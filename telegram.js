@@ -1,3 +1,4 @@
+import fs from "fs";
 import { Telegraf, Markup } from "telegraf";
 import pg from "pg";
 import { NL } from "./utils.js";
@@ -29,6 +30,16 @@ const LOG_TOPICS = {
   suggestion: 7,
   register: 80,
   submission: 81,
+};
+
+const GOOGLE_KEY_PATH = "./google-key.json";
+const GOOGLE_SHEET_ID = process.env.GOOGLE_SHEET_ID || "1-f-UIvEGJPLGK1y1HM7qUWfCJL0hPdkmwWX1SdT7IW4";
+const SHEET_TABS = {
+  giveaway: process.env.GOOGLE_SHEET_TAB || "Giveaway",
+  register: "Register",
+  submission: "Submissions",
+  report: "Reports",
+  suggestion: "Suggestions",
 };
 
 const THEME = {
@@ -119,6 +130,15 @@ const isTgAdmin = (ctx) => adminIds.has(String(ctx.from?.id));
 const esc = (s) => String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const mention = (id, name) => `<a href="tg://user?id=${id}">${esc(name)}</a>`;
 
+function getTodayMY() {
+  return new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Kuala_Lumpur",
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+  }).format(new Date());
+}
+
 function formatTimeLeft(ms) {
   const totalSec = Math.max(0, Math.ceil(ms / 1000));
   const days = Math.floor(totalSec / 86400);
@@ -140,37 +160,128 @@ function pickRandom(arr, n) {
   return copy.slice(0, n);
 }
 
-async function updateUserBalance(platoId, itemString) {
-  if (!process.env.DATABASE_URL) {
-    return { success: false, reason: "Tiada sambungan database" };
-  }
+// ================= GOOGLE SHEETS API (SEMUA TAB) =================
+async function getGoogleToken() {
+  if (!GOOGLE_SHEET_ID) return null;
+  try {
+    const { GoogleAuth } = await import("google-auth-library");
+    const options = { scopes: ["https://www.googleapis.com/auth/spreadsheets"] };
 
-  const match = itemString.trim().match(/^(\d+)\s+(coins|pips|points|sponsor points|points sponsor)/i);
-  if (!match) {
-    return { success: false, reason: "Bukan mata wang sistem (Manual)" };
+    if (process.env.GOOGLE_KEY_JSON) {
+      const creds = JSON.parse(process.env.GOOGLE_KEY_JSON);
+      if (creds.private_key) creds.private_key = creds.private_key.replace(/\
+/g, "
+");
+      options.credentials = creds;
+    } else if (fs.existsSync(GOOGLE_KEY_PATH)) {
+      options.keyFile = GOOGLE_KEY_PATH;
+    } else {
+      return null;
+    }
+
+    const auth = new GoogleAuth(options);
+    const client = await auth.getClient();
+    const tokenRes = await client.getAccessToken();
+    return tokenRes?.token || null;
+  } catch (err) {
+    console.error("Ralat Google Auth:", err.message);
+    return null;
   }
+}
+
+async function sheetGetValues(token, range) {
+  const url = `https://sheets.googleapis.com/v4/spreadsheets/${GOOGLE_SHEET_ID}/values/${encodeURIComponent(range)}`;
+  const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+  if (!res.ok) throw new Error(`Sheets GET ${res.status}`);
+  const data = await res.json();
+  return data.values || [];
+}
+
+async function sheetPutValues(token, range, values) {
+  const url = `https://sheets.googleapis.com/v4/spreadsheets/${GOOGLE_SHEET_ID}/values/${encodeURIComponent(range)}?valueInputOption=USER_ENTERED`;
+  const res = await fetch(url, {
+    method: "PUT",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ values }),
+  });
+  if (!res.ok) throw new Error(`Sheets PUT ${res.status}`);
+}
+
+async function sheetAppendRow(tab, endCol, rowValues) {
+  const token = await getGoogleToken();
+  if (!token) return null;
+  try {
+    const rows = await sheetGetValues(token, `${tab}!C4:C500`);
+    let targetRow = rows.length + 4;
+    for (let i = 0; i < rows.length; i++) {
+      if (!rows[i] || !rows[i][0]) { targetRow = i + 4; break; }
+    }
+    await sheetPutValues(token, `${tab}!B${targetRow}:${endCol}${targetRow}`, [rowValues]);
+    return targetRow;
+  } catch (err) {
+    console.error(`Gagal rekod ke tab ${tab}:`, err.message);
+    return null;
+  }
+}
+
+async function sheetUpdateStatus(tab, row, startCol, endCol, status, adminName) {
+  if (!row) return;
+  const token = await getGoogleToken();
+  if (!token) return;
+  try {
+    await sheetPutValues(token, `${tab}!${startCol}${row}:${endCol}${row}`, [[status, adminName || "Admin"]]);
+  } catch (err) {
+    console.error(`Gagal kemas kini status di tab ${tab}:`, err.message);
+  }
+}
+
+async function sheetAddWinner({ platoId, teleId, itemWin }) {
+  return sheetAppendRow(SHEET_TABS.giveaway, "G", [
+    getTodayMY(), platoId || "-", String(teleId || "-"), itemWin || "-", false, "-"
+  ]);
+}
+
+async function sheetMarkClaimed({ platoId, teleId, itemWin, approvedBy }) {
+  const token = await getGoogleToken();
+  if (!token) return;
+  try {
+    const rows = await sheetGetValues(token, `${SHEET_TABS.giveaway}!B4:G500`);
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const r = rows[i] || [];
+      const rowPlato = String(r[1] || "").toLowerCase();
+      const rowTele = String(r[2] || "");
+      const isClaimed = String(r[4] || "").toUpperCase() === "TRUE";
+      if (!isClaimed && ((teleId && rowTele === String(teleId)) || (platoId && rowPlato === String(platoId).toLowerCase()))) {
+        await sheetPutValues(token, `${SHEET_TABS.giveaway}!F${i + 4}:G${i + 4}`, [[true, approvedBy || "Admin"]]);
+        return;
+      }
+    }
+    await sheetAppendRow(SHEET_TABS.giveaway, "G", [
+      getTodayMY(), platoId || "-", String(teleId || "-"), itemWin || "-", true, approvedBy || "Admin"
+    ]);
+  } catch (err) {
+    console.error("Gagal kemas kini claim di Google Sheets:", err.message);
+  }
+}
+
+async function updateUserBalance(platoId, itemString) {
+  if (!process.env.DATABASE_URL) return { success: false, reason: "Tiada sambungan database" };
+  const match = itemString.trim().match(/^(\d+)\s+(coins|pips|points|sponsor points|points sponsor)/i);
+  if (!match) return { success: false, reason: "Bukan mata wang sistem (Manual)" };
 
   const amount = parseInt(match[1], 10);
   let currencyField = match[2].toLowerCase();
-
   if (currencyField === "coins") currencyField = "coins";
   else if (currencyField === "pips") currencyField = "pips";
   else if (currencyField.includes("sponsor")) currencyField = "sponsor_points";
   else currencyField = "points";
 
   try {
-    const query = `
-      UPDATE users 
-      SET ${currencyField} = ${currencyField} + $1 
-      WHERE plato_id = $2
-      RETURNING ${currencyField};
-    `;
-    const res = await pool.query(query, [amount, platoId]);
-
-    if (res.rowCount === 0) {
-      return { success: false, reason: "ID Plato tiada di database" };
-    }
-
+    const res = await pool.query(
+      `UPDATE users SET ${currencyField} = ${currencyField} + $1 WHERE plato_id = $2 RETURNING ${currencyField};`,
+      [amount, platoId]
+    );
+    if (res.rowCount === 0) return { success: false, reason: "ID Plato tiada di database" };
     return { success: true, newBalance: res.rows[0][currencyField], field: currencyField, amount };
   } catch (err) {
     console.error("Ralat database update:", err);
@@ -202,23 +313,17 @@ export function startTelegramBot() {
     if (startPayload && startPayload.startsWith("join_gwy_")) {
       const gwyId = startPayload.replace("join_gwy_", "");
       const game = giveaways.get(parseInt(gwyId, 10));
-      if (!game || game.ended) {
-        return ctx.reply("❌ Maaf, giveaway ini telah tamat atau tidak ditemui.");
-      }
+      if (!game || game.ended) return ctx.reply("❌ Maaf, giveaway ini telah tamat atau tidak ditemui.");
       if (game.participants.has(ctx.from.id)) {
         const existing = game.participants.get(ctx.from.id);
         return ctx.reply(
-          [
-            `⚠️ Anda sudah menyertai giveaway ini!/ You already join this giveaway!`,
-            `🎮 Plato ID : <code>${esc(existing.platoId)}</code>`,
-          ].join(NL),
+          [`⚠️ Anda sudah menyertai giveaway ini!/ You already join this giveaway!`, `🎮 Plato ID : <code>${esc(existing.platoId)}</code>`].join(NL),
           { parse_mode: "HTML" }
         );
       }
       userRegistrationState.set(ctx.from.id, parseInt(gwyId, 10));
       return ctx.reply(MESSAGES.enterPlatoId(esc(game.prize)), { parse_mode: "HTML" });
     }
-
     return ctx.reply(MESSAGES.helpText, { parse_mode: "HTML" });
   });
 
@@ -235,47 +340,26 @@ export function startTelegramBot() {
   async function startRejectPrompt(ctx, type, id, logChatId, logMsgId, threadId, hasMedia = false) {
     const adminName = ctx.from.first_name || ctx.from.username || "Admin";
     await ctx.answerCbQuery("💬 Taip sebab penolakan di chat log.");
-
     const prompt = await bot.telegram
       .sendMessage(
         logChatId,
         `💬 <b>${esc(adminName)}</b>, sila <b>Reply</b> mesej ini dengan sebab penolakan untuk dihantar kepada pemain.
 <i>(Taip <code>-</code> jika tiada sebab, atau <code>/batal</code> untuk batal)</i>`,
-        {
-          parse_mode: "HTML",
-          message_thread_id: threadId,
-          reply_markup: { force_reply: true, selective: true },
-        }
+        { parse_mode: "HTML", message_thread_id: threadId, reply_markup: { force_reply: true, selective: true } }
       )
       .catch(() => null);
-
     if (!prompt) return;
-
-    const job = {
-      type,
-      id,
-      adminId: ctx.from.id,
-      adminName,
-      logChatId,
-      logMsgId,
-      threadId,
-      hasMedia,
-      promptMsgId: prompt.message_id,
-    };
+    const job = { type, id, adminId: ctx.from.id, adminName, logChatId, logMsgId, threadId, hasMedia, promptMsgId: prompt.message_id };
     pendingRejects.set(String(prompt.message_id), job);
     pendingRejects.set(`user:${ctx.from.id}:${threadId || 0}`, job);
   }
 
-  // ================= REGISTER SYSTEM (TOPIC 80) =================
+  // ================= REGISTER (TOPIC 80 + TAB Register) =================
   async function handleRegister(ctx, rawText, media = null) {
     const body = rawText.replace(/^\/register(?:@\w+)?\s*/i, "").trim();
-
     if (!media || media.type !== "photo" || !body) {
       return ctx.reply(
-        [
-          `❌ Sila hantar screenshot stat profile bersama caption <code>/register</code>.`,
-          `💡 Contoh: <code>/register lyn &amp; fyy https://platoapp.com/link/aaa https://platoapp.com/link/bbb</code>`,
-        ].join(NL),
+        [`❌ Sila hantar screenshot stat profile bersama caption <code>/register</code>.`, `💡 Contoh: <code>/register lyn &amp; fyy https://platoapp.com/link/aaa https://platoapp.com/link/bbb</code>`].join(NL),
         { parse_mode: "HTML", reply_to_message_id: ctx.message.message_id }
       );
     }
@@ -290,52 +374,37 @@ export function startTelegramBot() {
       `👤 Pengirim : ${mention(ctx.from.id, userName)}`,
       `📋 Pemain   : ${esc(playersText)}`,
     ];
-
     if (links.length > 0) {
       lines.push(`🔗 Link     :`);
       links.forEach((l) => lines.push(`• ${esc(l)}`));
     }
 
     const sent = await bot.telegram
-      .sendPhoto(LOG_CHAT_ID, media.fileId, {
-        caption: lines.join(NL),
-        parse_mode: "HTML",
-        message_thread_id: LOG_TOPICS.register,
-      })
-      .catch((err) => {
-        console.error("Gagal hantar register log:", err);
-        return null;
-      });
+      .sendPhoto(LOG_CHAT_ID, media.fileId, { caption: lines.join(NL), parse_mode: "HTML", message_thread_id: LOG_TOPICS.register })
+      .catch((err) => { console.error("Gagal hantar register log:", err); return null; });
+    if (!sent) return ctx.reply("❌ Gagal menghantar pendaftaran ke Log Channel.");
 
-    if (!sent) {
-      return ctx.reply("❌ Gagal menghantar pendaftaran ke Log Channel.");
-    }
+    sheetAppendRow(SHEET_TABS.register, "E", [getTodayMY(), userName, playersText, links.join("
+") || "-"]);
 
-    return ctx.reply(
-      `✅ Terima kasih ${mention(ctx.from.id, userName)}! Pendaftaran anda telah direkodkan.`,
-      { parse_mode: "HTML", reply_to_message_id: ctx.message.message_id }
-    );
+    return ctx.reply(`✅ Terima kasih ${mention(ctx.from.id, userName)}! Pendaftaran anda telah direkodkan.`, {
+      parse_mode: "HTML", reply_to_message_id: ctx.message.message_id
+    });
   }
-
   bot.command("register", (ctx) => handleRegister(ctx, ctx.message.text, null));
 
-  // ================= SUBMISSION SYSTEM (TOPIC 81) =================
+  // ================= SUBMISSION (TOPIC 81 + TAB Submissions) =================
   async function handleSubmission(ctx, rawText, media = null) {
     const answerText = rawText.replace(/^\/submit(?:@\w+)?\s*/i, "").trim().slice(0, 1000);
-
     if (!answerText && !media) {
       return ctx.reply(
-        [
-          `❌ Format salah! Sila sertakan jawapan atau gambar penyertaan.`,
-          `💡 Contoh: <code>/submit Jawapan anda</code> (boleh hantar bersama gambar)`,
-        ].join(NL),
+        [`❌ Format salah! Sila sertakan jawapan atau gambar penyertaan.`, `💡 Contoh: <code>/submit Jawapan anda</code> (boleh hantar bersama gambar)`].join(NL),
         { parse_mode: "HTML", reply_to_message_id: ctx.message.message_id }
       );
     }
 
     const userName = ctx.from.first_name || ctx.from.username || String(ctx.from.id);
     const senderPlatoId = userPlatoIds.get(ctx.from.id) || "-";
-
     const text = [
       `💌 𝙿𝚎𝚗𝚢𝚎𝚛𝚝𝚊𝚊𝚗 𝙴𝚟𝚎𝚗𝚝`,
       THEME.divider,
@@ -343,66 +412,36 @@ export function startTelegramBot() {
       `📝 Jawapan : ${esc(answerText || "(Lampiran gambar)")}`,
     ].join(NL);
 
-    let sent = null;
-    if (media?.type === "photo") {
-      sent = await bot.telegram
-        .sendPhoto(LOG_CHAT_ID, media.fileId, {
-          caption: text,
-          parse_mode: "HTML",
-          message_thread_id: LOG_TOPICS.submission,
-        })
-        .catch((err) => {
-          console.error("Gagal hantar submission bergambar:", err);
-          return null;
-        });
-    } else {
-      sent = await bot.telegram
-        .sendMessage(LOG_CHAT_ID, text, {
-          parse_mode: "HTML",
-          message_thread_id: LOG_TOPICS.submission,
-        })
-        .catch((err) => {
-          console.error("Gagal hantar submission:", err);
-          return null;
-        });
-    }
+    const sent = media?.type === "photo"
+      ? await bot.telegram.sendPhoto(LOG_CHAT_ID, media.fileId, { caption: text, parse_mode: "HTML", message_thread_id: LOG_TOPICS.submission }).catch(() => null)
+      : await bot.telegram.sendMessage(LOG_CHAT_ID, text, { parse_mode: "HTML", message_thread_id: LOG_TOPICS.submission }).catch(() => null);
 
-    if (!sent) {
-      return ctx.reply("❌ Gagal menghantar penyertaan ke Log Channel.");
-    }
+    if (!sent) return ctx.reply("❌ Gagal menghantar penyertaan ke Log Channel.");
 
-    return ctx.reply(
-      `✅ Terima kasih ${mention(ctx.from.id, userName)}! Penyertaan event anda telah berjaya.`,
-      { parse_mode: "HTML", reply_to_message_id: ctx.message.message_id }
-    );
+    sheetAppendRow(SHEET_TABS.submission, "E", [getTodayMY(), userName, senderPlatoId, answerText || "(Lampiran gambar)"]);
+
+    return ctx.reply(`✅ Terima kasih ${mention(ctx.from.id, userName)}! Penyertaan event anda telah berjaya.`, {
+      parse_mode: "HTML", reply_to_message_id: ctx.message.message_id
+    });
   }
-
   bot.command("submit", (ctx) => handleSubmission(ctx, ctx.message.text, null));
 
-  // ================= SUGGESTION SYSTEM (TOPIC 7) =================
+  // ================= SUGGESTION (TOPIC 7 + TAB Suggestions) =================
   async function handleSuggestion(ctx, rawText, media = null) {
     const suggestionText = rawText.replace(/^\/suggest(?:ion)?(?:@\w+)?\s*/i, "").trim().slice(0, 1000);
-
     if (!suggestionText) {
       return ctx.reply(
-        [
-          `❌ Format salah! Sila tulis cadangan anda.`,
-          `💡 Contoh: <code>/suggest Tambah event baru hujung minggu</code>`,
-        ].join(NL),
+        [`❌ Format salah! Sila tulis cadangan anda.`, `💡 Contoh: <code>/suggest Tambah event baru hujung minggu</code>`].join(NL),
         { parse_mode: "HTML", reply_to_message_id: ctx.message.message_id }
       );
     }
 
     const id = String(Date.now());
     const sug = {
-      id,
-      originChatId: ctx.chat.id,
-      userId: ctx.from.id,
+      id, originChatId: ctx.chat.id, userId: ctx.from.id,
       userName: ctx.from.first_name || ctx.from.username || String(ctx.from.id),
       senderPlatoId: userPlatoIds.get(ctx.from.id) || "-",
-      text: suggestionText,
-      hasMedia: Boolean(media),
-      done: false,
+      text: suggestionText, hasMedia: Boolean(media), done: false, sheetRow: null,
     };
     suggestions.set(id, sug);
 
@@ -414,135 +453,63 @@ export function startTelegramBot() {
       `⏳ Status   : Menunggu Admin`,
     ].join(NL);
 
-    const buttons = Markup.inlineKeyboard([
-      [
-        Markup.button.callback("✅", `tg_sug:approve:${id}`),
-        Markup.button.callback("❎", `tg_sug:reject:${id}`),
-      ],
-    ]);
+    const buttons = Markup.inlineKeyboard([[Markup.button.callback("✅", `tg_sug:approve:${id}`), Markup.button.callback("❎", `tg_sug:reject:${id}`)]]);
+    const sent = media?.type === "photo"
+      ? await bot.telegram.sendPhoto(LOG_CHAT_ID, media.fileId, { caption: text, parse_mode: "HTML", message_thread_id: LOG_TOPICS.suggestion, ...buttons }).catch(() => null)
+      : await bot.telegram.sendMessage(LOG_CHAT_ID, text, { parse_mode: "HTML", message_thread_id: LOG_TOPICS.suggestion, ...buttons }).catch(() => null);
 
-    let sent = null;
-    if (media?.type === "photo") {
-      sent = await bot.telegram
-        .sendPhoto(LOG_CHAT_ID, media.fileId, {
-          caption: text,
-          parse_mode: "HTML",
-          message_thread_id: LOG_TOPICS.suggestion,
-          ...buttons,
-        })
-        .catch((err) => {
-          console.error("Gagal hantar suggestion bergambar:", err);
-          return null;
-        });
-    } else {
-      sent = await bot.telegram
-        .sendMessage(LOG_CHAT_ID, text, {
-          parse_mode: "HTML",
-          message_thread_id: LOG_TOPICS.suggestion,
-          ...buttons,
-        })
-        .catch((err) => {
-          console.error("Gagal hantar suggestion:", err);
-          return null;
-        });
-    }
+    if (!sent) return ctx.reply("❌ Gagal menghantar cadangan ke Log Channel.");
 
-    if (!sent) {
-      return ctx.reply("❌ Gagal menghantar cadangan ke Log Channel. Pastikan bot sudah masuk group log.");
-    }
+    sug.sheetRow = await sheetAppendRow(SHEET_TABS.suggestion, "F", [getTodayMY(), `${sug.userName} (${sug.senderPlatoId})`, sug.text, "Menunggu", "-"]);
 
-    return ctx.reply(
-      `♻️ Terima kasih ${mention(sug.userId, sug.userName)}! Cadangan anda telah dihantar.`,
-      { parse_mode: "HTML", reply_to_message_id: ctx.message.message_id }
-    );
+    return ctx.reply(`💌 Terima kasih ${mention(sug.userId, sug.userName)}! Cadangan anda telah dihantar.`, {
+      parse_mode: "HTML", reply_to_message_id: ctx.message.message_id
+    });
   }
-
   bot.command(["suggest", "suggestion"], (ctx) => handleSuggestion(ctx, ctx.message.text));
 
   bot.action(/^tg_sug:(approve|reject):(.+)$/, async (ctx) => {
-    if (!isTgAdmin(ctx)) {
-      return ctx.answerCbQuery("❌ Hanya Admin boleh uruskan cadangan!", { show_alert: true });
-    }
-
+    if (!isTgAdmin(ctx)) return ctx.answerCbQuery("❌ Hanya Admin boleh uruskan cadangan!", { show_alert: true });
     const [, status, id] = ctx.match;
     const sug = suggestions.get(id);
-    if (!sug || sug.done) {
-      return ctx.answerCbQuery("⚠️ Cadangan ini sudah selesai diproses.", { show_alert: true });
-    }
-
-    if (status === "reject") {
-      return startRejectPrompt(
-        ctx,
-        "suggestion",
-        id,
-        ctx.chat.id,
-        ctx.callbackQuery.message.message_id,
-        LOG_TOPICS.suggestion,
-        sug.hasMedia
-      );
-    }
+    if (!sug || sug.done) return ctx.answerCbQuery("⚠️ Cadangan ini sudah selesai diproses.", { show_alert: true });
+    if (status === "reject") return startRejectPrompt(ctx, "suggestion", id, ctx.chat.id, ctx.callbackQuery.message.message_id, LOG_TOPICS.suggestion, sug.hasMedia);
 
     sug.done = true;
     const adminName = ctx.from.first_name || ctx.from.username || "Admin";
     await ctx.answerCbQuery("✅ Cadangan diterima!");
 
     const updatedText = [
-      `🌷 𝙲𝚊𝚍𝚊𝚗𝚐𝚊𝚗`,
-      THEME.divider,
+      `🌷 𝙲𝚊𝚍𝚊𝚗𝚐𝚊𝚗`, THEME.divider,
       `👤 Daripada  : ${mention(sug.userId, sug.userName)} (<code>${esc(sug.senderPlatoId)}</code>)`,
-      `📝 Cadangan : ${esc(sug.text)}`,
-      `⏳ Status   : ✅ Diterima (${esc(adminName)})`,
+      `📝 Cadangan : ${esc(sug.text)}`, `⏳ Status   : ✅ Diterima (${esc(adminName)})`,
     ].join(NL);
 
-    if (sug.hasMedia) {
-      await ctx.editMessageCaption(updatedText, { parse_mode: "HTML" }).catch(() => {});
-    } else {
-      await ctx.editMessageText(updatedText, { parse_mode: "HTML" }).catch(() => {});
-    }
+    if (sug.hasMedia) await ctx.editMessageCaption(updatedText, { parse_mode: "HTML" }).catch(() => {});
+    else await ctx.editMessageText(updatedText, { parse_mode: "HTML" }).catch(() => {});
 
-    await bot.telegram
-      .sendMessage(
-        sug.originChatId,
-        `✅ ${mention(sug.userId, sug.userName)}, cadangan anda telah diterima.`,
-        { parse_mode: "HTML" }
-      )
-      .catch(() => {});
+    sheetUpdateStatus(SHEET_TABS.suggestion, sug.sheetRow, "E", "F", "✅ Diterima", adminName);
+    await bot.telegram.sendMessage(sug.originChatId, `✅ ${mention(sug.userId, sug.userName)}, cadangan anda telah diterima.`, { parse_mode: "HTML" }).catch(() => {});
   });
 
-  // ================= CLAIM SYSTEM (TOPIC 4) =================
+  // ================= CLAIM (TOPIC 4 + TAB Giveaway) =================
   bot.command("claim", async (ctx) => {
     const parts = ctx.message.text.trim().split(/\s+/);
     const platoLink = parts[1];
     const item = parts.slice(2).join(" ");
-
     if (!platoLink || !item || !/^https?:\/\//i.test(platoLink)) {
-      return ctx.reply(
-        [
-          `❌ Format salah! Sila sertakan <b>Link Plato</b> dan <b>Item</b>.`,
-          `💡 Contoh: <code>/claim https://platoapp.com/link/xxx Nova Bubble</code>`,
-        ].join(NL),
-        { parse_mode: "HTML" }
-      );
+      return ctx.reply([`❌ Format salah! Sila sertakan <b>Link Plato</b> dan <b>Item</b>.`, `💡 Contoh: <code>/claim https://platoapp.com/link/xxx Nova Bubble</code>`].join(NL), { parse_mode: "HTML" });
     }
 
     const platoIdMatch = platoLink.match(/link\/([a-zA-Z0-9_-]+)/i) || [null, "-"];
-    const guessedPlatoId = platoIdMatch[1] || platoLink.split("/").pop();
-
     const winInfo = recentWins.get(ctx.from.id);
-    const platoId = winInfo?.platoId || userPlatoIds.get(ctx.from.id) || guessedPlatoId;
+    const platoId = winInfo?.platoId || userPlatoIds.get(ctx.from.id) || platoIdMatch[1] || platoLink.split("/").pop();
     const giveawayTitle = winInfo?.prize || item;
-
     const id = String(Date.now());
     const claim = {
-      id,
-      originChatId: ctx.chat.id,
-      userId: ctx.from.id,
+      id, originChatId: ctx.chat.id, userId: ctx.from.id,
       userName: ctx.from.first_name || ctx.from.username || String(ctx.from.id),
-      platoLink,
-      platoId,
-      item,
-      giveawayTitle,
-      done: false,
+      platoLink, platoId, item, giveawayTitle, done: false,
     };
     claims.set(id, claim);
 
@@ -550,570 +517,253 @@ export function startTelegramBot() {
     const sent = await bot.telegram
       .sendMessage(
         targetChatId,
-        MESSAGES.claimRequest(
-          claim.userId,
-          esc(claim.userName),
-          esc(claim.platoId),
-          esc(claim.platoLink),
-          esc(claim.item),
-          esc(claim.giveawayTitle)
-        ),
+        MESSAGES.claimRequest(claim.userId, esc(claim.userName), esc(claim.platoId), esc(claim.platoLink), esc(claim.item), esc(claim.giveawayTitle)),
         {
-          parse_mode: "HTML",
-          disable_web_page_preview: true,
-          message_thread_id: LOG_TOPICS.claim,
-          ...Markup.inlineKeyboard([
-            [
-              Markup.button.callback("✅", `tg_claim:approve:${id}`),
-              Markup.button.callback("❎", `tg_claim:reject:${id}`),
-            ],
-          ]),
+          parse_mode: "HTML", disable_web_page_preview: true, message_thread_id: LOG_TOPICS.claim,
+          ...Markup.inlineKeyboard([[Markup.button.callback("✅", `tg_claim:approve:${id}`), Markup.button.callback("❎", `tg_claim:reject:${id}`)]]),
         }
       )
-      .catch((err) => {
-        console.error("Gagal hantar claim ke group admin:", err);
-        return null;
-      });
+      .catch(() => null);
 
-    if (!sent) {
-      return ctx.reply("❌ Gagal hantar claim ke group Admin. Pastikan bot sudah masuk group tersebut.");
-    }
-
+    if (!sent) return ctx.reply("❌ Gagal hantar claim ke group Admin.");
     if (String(targetChatId) !== String(ctx.chat.id)) {
-      await ctx.reply(MESSAGES.claimSubmitted(claim.userId, esc(claim.userName), esc(claim.item)), {
-        parse_mode: "HTML",
-        reply_to_message_id: ctx.message.message_id
-      });
+      await ctx.reply(MESSAGES.claimSubmitted(claim.userId, esc(claim.userName), esc(claim.item)), { parse_mode: "HTML", reply_to_message_id: ctx.message.message_id });
     }
   });
 
   bot.action(/^tg_claim:(approve|reject):(.+)$/, async (ctx) => {
-    if (!isTgAdmin(ctx)) {
-      return ctx.answerCbQuery("❌ Hanya Admin boleh menguruskan tuntutan!", { show_alert: true });
-    }
-
+    if (!isTgAdmin(ctx)) return ctx.answerCbQuery("❌ Hanya Admin boleh menguruskan tuntutan!", { show_alert: true });
     const [, status, id] = ctx.match;
     const claim = claims.get(id);
-    if (!claim || claim.done) {
-      return ctx.answerCbQuery("⚠️ Tuntutan ini sudah diselesaikan.", { show_alert: true });
-    }
-
-    if (status === "reject") {
-      return startRejectPrompt(
-        ctx,
-        "claim",
-        id,
-        ctx.chat.id,
-        ctx.callbackQuery.message.message_id,
-        LOG_TOPICS.claim,
-        false
-      );
-    }
+    if (!claim || claim.done) return ctx.answerCbQuery("⚠️ Tuntutan ini sudah diselesaikan.", { show_alert: true });
+    if (status === "reject") return startRejectPrompt(ctx, "claim", id, ctx.chat.id, ctx.callbackQuery.message.message_id, LOG_TOPICS.claim, false);
 
     claim.done = true;
     const adminName = ctx.from.first_name || ctx.from.username || "Admin";
     const dbResult = await updateUserBalance(claim.platoId, claim.item);
-    const statusText = dbResult.success
-      ? `✅ Diterima &amp; Auto (${esc(adminName)})`
-      : `✅ Diterima (${esc(adminName)})`;
+    const statusText = dbResult.success ? `✅ Diterima &amp; Auto (${esc(adminName)})` : `✅ Diterima (${esc(adminName)})`;
 
     await ctx.answerCbQuery("✅ Tuntutan diterima!");
+    await ctx.editMessageText(
+      MESSAGES.claimRequest(claim.userId, esc(claim.userName), esc(claim.platoId), esc(claim.platoLink), esc(claim.item), esc(claim.giveawayTitle), statusText),
+      { parse_mode: "HTML", disable_web_page_preview: true }
+    ).catch(() => {});
 
-    await ctx
-      .editMessageText(
-        MESSAGES.claimRequest(
-          claim.userId,
-          esc(claim.userName),
-          esc(claim.platoId),
-          esc(claim.platoLink),
-          esc(claim.item),
-          esc(claim.giveawayTitle),
-          statusText
-        ),
-        { parse_mode: "HTML", disable_web_page_preview: true }
-      )
-      .catch(() => {});
-
-    await bot.telegram
-      .sendMessage(
-        claim.originChatId,
-        MESSAGES.claimApprovedUser(claim.userId, esc(claim.userName), esc(claim.item)),
-        { parse_mode: "HTML" }
-      )
-      .catch(() => {});
+    await bot.telegram.sendMessage(claim.originChatId, MESSAGES.claimApprovedUser(claim.userId, esc(claim.userName), esc(claim.item)), { parse_mode: "HTML" }).catch(() => {});
+    sheetMarkClaimed({ platoId: claim.platoId, teleId: claim.userId, itemWin: claim.item, approvedBy: adminName });
   });
 
-  // ================= REPORT SYSTEM (TOPIC 5) =================
+  // ================= REPORT (TOPIC 5 + TAB Reports) =================
   async function handleReport(ctx, rawText, media = null) {
     const parts = rawText.trim().split(/\s+/);
     const platoId = parts[1];
     const reason = parts.slice(2).join(" ").slice(0, 500);
-
     if (!platoId) {
-      return ctx.reply(
-        [
-          `❌ Format salah! Sila sertakan <b>ID Plato</b> dan sebab.`,
-          `💡 Contoh: <code>/report ID_Plato Guna bot haram</code>`,
-        ].join(NL),
-        { parse_mode: "HTML", reply_to_message_id: ctx.message.message_id }
-      );
+      return ctx.reply([`❌ Format salah! Sila sertakan <b>ID Plato</b> dan sebab.`, `💡 Contoh: <code>/report ID_Plato Guna bot haram</code>`].join(NL), { parse_mode: "HTML", reply_to_message_id: ctx.message.message_id });
     }
 
     const id = String(Date.now());
     const report = {
-      id,
-      originChatId: ctx.chat.id,
-      userId: ctx.from.id,
+      id, originChatId: ctx.chat.id, userId: ctx.from.id,
       userName: ctx.from.first_name || ctx.from.username || String(ctx.from.id),
       reporterPlatoId: userPlatoIds.get(ctx.from.id) || "-",
-      platoId: platoId.slice(0, 50),
-      reason: reason || "Tiada keterangan lanjut",
-      hasMedia: Boolean(media),
-      done: false,
+      platoId: platoId.slice(0, 50), reason: reason || "Tiada keterangan lanjut",
+      hasMedia: Boolean(media), done: false, sheetRow: null,
     };
     reports.set(id, report);
 
     const text = [
-      `${THEME.alert} 𝚁𝚎𝚙𝚘𝚛𝚝`,
-      THEME.divider,
+      `${THEME.alert} 𝚁𝚎𝚙𝚘𝚛𝚝`, THEME.divider,
       `👤 Pelapor : ${mention(report.userId, report.userName)} (<code>${esc(report.reporterPlatoId)}</code>)`,
       `🎮 ID      : <code>${esc(report.platoId)}</code>`,
-      `📝 Sebab   : ${esc(report.reason)}`,
-      `⏳ Status  : Menunggu Admin`,
+      `📝 Sebab   : ${esc(report.reason)}`, `⏳ Status  : Menunggu Admin`,
     ].join(NL);
 
-    const buttons = Markup.inlineKeyboard([
-      [
-        Markup.button.callback("✅", `tg_report:approve:${id}`),
-        Markup.button.callback("❎", `tg_report:reject:${id}`),
-      ],
-    ]);
-
+    const buttons = Markup.inlineKeyboard([[Markup.button.callback("✅", `tg_report:approve:${id}`), Markup.button.callback("❎", `tg_report:reject:${id}`)]]);
     const targetChatId = REPORT_CHAT_ID || ctx.chat.id;
-    let sent = null;
+    const sent = media?.type === "photo"
+      ? await bot.telegram.sendPhoto(targetChatId, media.fileId, { caption: text, parse_mode: "HTML", message_thread_id: LOG_TOPICS.report, ...buttons }).catch(() => null)
+      : await bot.telegram.sendMessage(targetChatId, text, { parse_mode: "HTML", message_thread_id: LOG_TOPICS.report, ...buttons }).catch(() => null);
 
-    if (media?.type === "photo") {
-      sent = await bot.telegram
-        .sendPhoto(targetChatId, media.fileId, {
-          caption: text,
-          parse_mode: "HTML",
-          message_thread_id: LOG_TOPICS.report,
-          ...buttons,
-        })
-        .catch((err) => {
-          console.error("Gagal hantar laporan bergambar:", err);
-          return null;
-        });
-    } else {
-      sent = await bot.telegram
-        .sendMessage(targetChatId, text, {
-          parse_mode: "HTML",
-          message_thread_id: LOG_TOPICS.report,
-          ...buttons,
-        })
-        .catch((err) => {
-          console.error("Gagal hantar laporan:", err);
-          return null;
-        });
-    }
+    if (!sent) return ctx.reply("❌ Gagal hantar laporan ke group Admin.");
 
-    if (!sent) {
-      return ctx.reply("❌ Gagal hantar laporan ke group Admin. Pastikan bot sudah masuk group tersebut.");
-    }
+    report.sheetRow = await sheetAppendRow(SHEET_TABS.report, "G", [getTodayMY(), `${report.userName} (${report.reporterPlatoId})`, report.platoId, report.reason, "Menunggu", "-"]);
 
     if (String(targetChatId) !== String(ctx.chat.id)) {
-      await ctx.reply(
-        `🔎 ${mention(report.userId, report.userName)}, laporan untuk ID Plato <code>${esc(report.platoId)}</code> telah dihantar untuk siasatan admin!`,
-        { parse_mode: "HTML", reply_to_message_id: ctx.message.message_id }
-      );
+      await ctx.reply(`🔎 ${mention(report.userId, report.userName)}, laporan untuk ID Plato <code>${esc(report.platoId)}</code> telah dihantar untuk siasatan admin!`, { parse_mode: "HTML", reply_to_message_id: ctx.message.message_id });
     }
   }
-
   bot.command("report", (ctx) => handleReport(ctx, ctx.message.text));
 
   bot.action(/^tg_report:(approve|reject):(.+)$/, async (ctx) => {
-    if (!isTgAdmin(ctx)) {
-      return ctx.answerCbQuery("❌ Hanya Admin boleh uruskan laporan!", { show_alert: true });
-    }
-
+    if (!isTgAdmin(ctx)) return ctx.answerCbQuery("❌ Hanya Admin boleh uruskan laporan!", { show_alert: true });
     const [, status, id] = ctx.match;
     const report = reports.get(id);
-    if (!report || report.done) {
-      return ctx.answerCbQuery("⚠️ Laporan ini sudah selesai diproses.", { show_alert: true });
-    }
-
-    if (status === "reject") {
-      return startRejectPrompt(
-        ctx,
-        "report",
-        id,
-        ctx.chat.id,
-        ctx.callbackQuery.message.message_id,
-        LOG_TOPICS.report,
-        report.hasMedia
-      );
-    }
+    if (!report || report.done) return ctx.answerCbQuery("⚠️ Laporan ini sudah selesai diproses.", { show_alert: true });
+    if (status === "reject") return startRejectPrompt(ctx, "report", id, ctx.chat.id, ctx.callbackQuery.message.message_id, LOG_TOPICS.report, report.hasMedia);
 
     report.done = true;
     const adminName = ctx.from.first_name || ctx.from.username || "Admin";
     await ctx.answerCbQuery("✅ Laporan diterima!");
 
     const updatedText = [
-      `${THEME.alert} 𝚁𝚎𝚙𝚘𝚛𝚝`,
-      THEME.divider,
+      `${THEME.alert} 𝚁𝚎𝚙𝚘𝚛𝚝`, THEME.divider,
       `👤 Pelapor : ${mention(report.userId, report.userName)} (<code>${esc(report.reporterPlatoId)}</code>)`,
       `🎮 ID      : <code>${esc(report.platoId)}</code>`,
-      `📝 Sebab   : ${esc(report.reason)}`,
-      `⏳ Status  : ✅ Diterima (${esc(adminName)})`,
+      `📝 Sebab   : ${esc(report.reason)}`, `⏳ Status  : ✅ Diterima (${esc(adminName)})`,
     ].join(NL);
 
-    if (report.hasMedia) {
-      await ctx.editMessageCaption(updatedText, { parse_mode: "HTML" }).catch(() => {});
-    } else {
-      await ctx.editMessageText(updatedText, { parse_mode: "HTML" }).catch(() => {});
-    }
+    if (report.hasMedia) await ctx.editMessageCaption(updatedText, { parse_mode: "HTML" }).catch(() => {});
+    else await ctx.editMessageText(updatedText, { parse_mode: "HTML" }).catch(() => {});
 
-    await bot.telegram
-      .sendMessage(
-        report.originChatId,
-        `✅ ${mention(report.userId, report.userName)}, laporan untuk ID Plato <code>${esc(report.platoId)}</code> telah diterima dan selesai disemak.`,
-        { parse_mode: "HTML" }
-      )
-      .catch(() => {});
+    sheetUpdateStatus(SHEET_TABS.report, report.sheetRow, "F", "G", "✅ Diterima", adminName);
+    await bot.telegram.sendMessage(report.originChatId, `✅ ${mention(report.userId, report.userName)}, laporan untuk ID Plato <code>${esc(report.platoId)}</code> telah diterima dan selesai disemak.`, { parse_mode: "HTML" }).catch(() => {});
   });
 
-  // ================= GIVEAWAY SYSTEM (GROUP & CHANNEL) =================
+  // ================= GIVEAWAY & REROLL (GROUP & CHANNEL + TAB Giveaway) =================
   const buildJoinButton = (msgId, ctx) => {
     const botUsername = bot.botInfo?.username || ctx?.botInfo?.username || "";
     if (!botUsername) return {};
-    return Markup.inlineKeyboard([
-      [Markup.button.url("🎉 Join Giveaway", `https://t.me/${botUsername}?start=join_gwy_${msgId}`)]
-    ]);
+    return Markup.inlineKeyboard([[Markup.button.url("🎉 Join Giveaway", `https://t.me/${botUsername}?start=join_gwy_${msgId}`)]]);
   };
 
   async function handleCreateGiveaway(ctx, rawText, photoFileId = null, isChannel = false) {
-    if (!isChannel && !isTgAdmin(ctx)) {
-      return ctx.reply("❌ Hanya Admin boleh mulakan giveaway!");
-    }
-
+    if (!isChannel && !isTgAdmin(ctx)) return ctx.reply("❌ Hanya Admin boleh mulakan giveaway!");
     const parts = rawText.trim().split(/\s+/);
     const mins = parseInt(parts[1], 10);
     const winnersCount = parseInt(parts[2], 10);
     const prize = parts.slice(3).join(" ");
 
     if (isNaN(mins) || mins <= 0 || isNaN(winnersCount) || winnersCount <= 0 || !prize) {
-      const errMsg = await bot.telegram
-        .sendMessage(
-          ctx.chat.id,
-          [
-            `❌ Format: <code>/giveaway &lt;minit&gt; &lt;pemenang&gt; &lt;prize&gt;</code>`,
-            `💡 Contoh: <code>/giveaway 5 1 1000 Coins</code>`,
-          ].join(NL),
-          { parse_mode: "HTML" }
-        )
-        .catch(() => null);
-      if (isChannel && errMsg) {
-        setTimeout(() => bot.telegram.deleteMessage(ctx.chat.id, errMsg.message_id).catch(() => {}), 8000);
-      }
+      const errMsg = await bot.telegram.sendMessage(ctx.chat.id, [`❌ Format: <code>/giveaway &lt;minit&gt; &lt;pemenang&gt; &lt;prize&gt;</code>`, `💡 Contoh: <code>/giveaway 5 1 1000 Coins</code>`].join(NL), { parse_mode: "HTML" }).catch(() => null);
+      if (isChannel && errMsg) setTimeout(() => bot.telegram.deleteMessage(ctx.chat.id, errMsg.message_id).catch(() => {}), 8000);
       return;
     }
 
-    const game = {
-      chatId: ctx.chat.id,
-      msgId: null,
-      prize,
-      winnersCount,
-      endTime: Date.now() + mins * 60 * 1000,
-      participants: new Map(),
-      winners: new Set(),
-      ended: false,
-      timer: null,
-      photoFileId: photoFileId,
-      lastText: "",
-      updateMsg: null,
-    };
-
-    let msg;
-    const draftText = "⌛ Memulakan giveaway...";
-
-    if (photoFileId) {
-      msg = await bot.telegram
-        .sendPhoto(ctx.chat.id, photoFileId, { caption: draftText, parse_mode: "HTML" })
-        .catch(() => null);
-    } else {
-      msg = await bot.telegram
-        .sendMessage(ctx.chat.id, draftText, { parse_mode: "HTML" })
-        .catch(() => null);
-    }
-
+    const game = { chatId: ctx.chat.id, msgId: null, prize, winnersCount, endTime: Date.now() + mins * 60 * 1000, participants: new Map(), winners: new Set(), ended: false, timer: null, photoFileId, lastText: "", updateMsg: null };
+    const msg = photoFileId
+      ? await bot.telegram.sendPhoto(ctx.chat.id, photoFileId, { caption: "⌛ Memulakan giveaway...", parse_mode: "HTML" }).catch(() => null)
+      : await bot.telegram.sendMessage(ctx.chat.id, "⌛ Memulakan giveaway...", { parse_mode: "HTML" }).catch(() => null);
     if (!msg) return;
 
     game.msgId = msg.message_id;
     giveaways.set(msg.message_id, game);
-
-    await bot.telegram
-      .pinChatMessage(game.chatId, game.msgId, { disable_notification: false })
-      .catch(() => {});
+    await bot.telegram.pinChatMessage(game.chatId, game.msgId, { disable_notification: false }).catch(() => {});
 
     const updateGwyMsgText = async (ended = false) => {
-      const timeStr = formatTimeLeft(game.endTime - Date.now());
-      const gwyText = MESSAGES.giveawayStatus(esc(game.prize), game.winnersCount, timeStr, game.participants.size, ended);
+      const gwyText = MESSAGES.giveawayStatus(esc(game.prize), game.winnersCount, formatTimeLeft(game.endTime - Date.now()), game.participants.size, ended);
       if (!ended && gwyText === game.lastText) return;
       game.lastText = gwyText;
-
       const extra = ended ? {} : buildJoinButton(game.msgId, ctx);
-      if (game.photoFileId) {
-        await bot.telegram.editMessageCaption(game.chatId, game.msgId, undefined, gwyText, {
-          parse_mode: "HTML",
-          ...extra,
-        }).catch(() => {});
-      } else {
-        await bot.telegram.editMessageText(game.chatId, game.msgId, undefined, gwyText, {
-          parse_mode: "HTML",
-          ...extra,
-        }).catch(() => {});
-      }
+      if (game.photoFileId) await bot.telegram.editMessageCaption(game.chatId, game.msgId, undefined, gwyText, { parse_mode: "HTML", ...extra }).catch(() => {});
+      else await bot.telegram.editMessageText(game.chatId, game.msgId, undefined, gwyText, { parse_mode: "HTML", ...extra }).catch(() => {});
     };
 
     game.updateMsg = updateGwyMsgText;
     await updateGwyMsgText(false);
-
-    game.timer = setInterval(async () => {
-      if (game.ended || Date.now() >= game.endTime) {
-        clearInterval(game.timer);
-        return;
-      }
-      await updateGwyMsgText(false);
-    }, 60_000);
+    game.timer = setInterval(async () => { if (game.ended || Date.now() >= game.endTime) { clearInterval(game.timer); return; } await updateGwyMsgText(false); }, 60_000);
 
     setTimeout(async () => {
       clearInterval(game.timer);
       if (game.ended) return;
       game.ended = true;
-
       const entries = [...game.participants.entries()];
-
       await updateGwyMsgText(true);
-
-      await bot.telegram
-        .unpinChatMessage(game.chatId, game.msgId)
-        .catch(() => {});
-
-      if (entries.length === 0) {
-        return bot.telegram.sendMessage(game.chatId, `😢 Giveaway <b>${esc(prize)}</b> tamat tanpa penyertaan.`, { parse_mode: "HTML" }).catch(() => {});
-      }
+      await bot.telegram.unpinChatMessage(game.chatId, game.msgId).catch(() => {});
+      if (entries.length === 0) return bot.telegram.sendMessage(game.chatId, `😢 Giveaway <b>${esc(prize)}</b> tamat tanpa penyertaan.`, { parse_mode: "HTML" }).catch(() => {});
 
       const winners = pickRandom(entries, Math.min(game.winnersCount, entries.length));
       for (const [uid, p] of winners) {
         game.winners.add(uid);
         recentWins.set(uid, { prize: game.prize, platoId: p.platoId });
+        await sheetAddWinner({ platoId: p.platoId, teleId: uid, itemWin: game.prize });
       }
 
-      const winnerLines = winners
-        .map(([uid, p]) => `• ${mention(uid, p.name)} (<code>${esc(p.platoId)}</code>)`)
-        .join(NL);
-
-      const winMsg = await bot.telegram
-        .sendMessage(game.chatId, MESSAGES.giveawayWinners(esc(prize), winnerLines), { parse_mode: "HTML" })
-        .catch(() => null);
-
+      const winnerLines = winners.map(([uid, p]) => `• ${mention(uid, p.name)} (<code>${esc(p.platoId)}</code>)`).join(NL);
+      const winMsg = await bot.telegram.sendMessage(game.chatId, MESSAGES.giveawayWinners(esc(prize), winnerLines), { parse_mode: "HTML" }).catch(() => null);
       if (winMsg) giveaways.set(winMsg.message_id, game);
 
-      await bot.telegram
-        .sendMessage(
-          LOG_CHAT_ID,
-          [
-            `🗂️ 𝙶𝚒𝚟𝚎𝚊𝚠𝚊𝚢 𝙻𝚘𝚐`,
-            THEME.divider,
-            `🎁 Prize   : ${esc(prize)}`,
-            `👥 Peserta : ${entries.length}`,
-            `🏆 Pemenang:
-${winnerLines}`,
-          ].join(NL),
-          { parse_mode: "HTML", message_thread_id: LOG_TOPICS.giveaway }
-        )
-        .catch((err) => console.error("Gagal menghantar giveaway log:", err));
-
+      await bot.telegram.sendMessage(LOG_CHAT_ID, [`🗂️ 𝙶𝚒𝚟𝚎𝚊𝚠𝚊𝚢 𝙻𝚘𝚐`, THEME.divider, `🎁 Prize   : ${esc(prize)}`, `👥 Peserta : ${entries.length}`, `🏆 Pemenang:
+${winnerLines}`].join(NL), { parse_mode: "HTML", message_thread_id: LOG_TOPICS.giveaway }).catch(() => {});
     }, mins * 60 * 1000);
   }
 
   async function handleReroll(ctx, rawText, replyId, isChannel = false) {
-    if (!isChannel && !isTgAdmin(ctx)) {
-      return ctx.reply("❌ Hanya Admin boleh reroll giveaway!");
-    }
-
+    if (!isChannel && !isTgAdmin(ctx)) return ctx.reply("❌ Hanya Admin boleh reroll giveaway!");
     const sendInfo = async (text) => {
       const m = await bot.telegram.sendMessage(ctx.chat.id, text, { parse_mode: "HTML" }).catch(() => null);
-      if (isChannel && m) {
-        setTimeout(() => bot.telegram.deleteMessage(ctx.chat.id, m.message_id).catch(() => {}), 8000);
-      }
+      if (isChannel && m) setTimeout(() => bot.telegram.deleteMessage(ctx.chat.id, m.message_id).catch(() => {}), 8000);
     };
-
-    if (!replyId) {
-      return sendInfo("❌ Sila <b>Reply</b> pada mesej giveaway atau mesej pemenang dengan <code>/reroll</code> (atau <code>/reroll 2</code>).");
-    }
-
+    if (!replyId) return sendInfo("❌ Sila <b>Reply</b> pada mesej giveaway atau mesej pemenang dengan <code>/reroll</code>.");
     const game = giveaways.get(replyId);
     if (!game) return sendInfo("❌ Data giveaway tidak ditemui (mungkin bot pernah restart).");
     if (!game.ended) return sendInfo("⏳ Giveaway ini masih berjalan, belum tamat.");
 
-    const parts = rawText.trim().split(/\s+/);
-    const count = Math.max(1, parseInt(parts[1], 10) || 1);
-
+    const count = Math.max(1, parseInt(rawText.trim().split(/\s+/)[1], 10) || 1);
     const eligible = [...game.participants.entries()].filter(([uid]) => !game.winners.has(uid));
-    if (eligible.length === 0) {
-      return sendInfo("⚠️ Tiada peserta lain yang tinggal untuk di-reroll.");
-    }
+    if (eligible.length === 0) return sendInfo("⚠️ Tiada peserta lain yang tinggal untuk di-reroll.");
 
     const newWinners = pickRandom(eligible, Math.min(count, eligible.length));
     for (const [uid, p] of newWinners) {
       game.winners.add(uid);
       recentWins.set(uid, { prize: game.prize, platoId: p.platoId });
+      await sheetAddWinner({ platoId: p.platoId, teleId: uid, itemWin: game.prize });
     }
 
-    const winnerLines = newWinners
-      .map(([uid, p]) => `• ${mention(uid, p.name)} (<code>${esc(p.platoId)}</code>)`)
-      .join(NL);
-
-    const rerollMsg = await bot.telegram
-      .sendMessage(
-        ctx.chat.id,
-        [
-          `🔄 𝚁𝚎𝚛𝚘𝚕𝚕 𝚆𝚒𝚗𝚗𝚎𝚛`,
-          THEME.divider,
-          winnerLines,
-          `🎁 Prize : ${esc(game.prize)}`,
-          THEME.divider,
-          `📌 Cara claim:`,
-          `DM @PlatoMyBot`,
-          `<code>/claim [Link Friend Plato] [Item List]</code>`,
-        ].join(NL),
-        { parse_mode: "HTML" }
-      )
-      .catch(() => null);
-
+    const winnerLines = newWinners.map(([uid, p]) => `• ${mention(uid, p.name)} (<code>${esc(p.platoId)}</code>)`).join(NL);
+    const rerollMsg = await bot.telegram.sendMessage(ctx.chat.id, [`🔄 𝚁𝚎𝚛𝚘𝚕𝚕 𝚆𝚒𝚗𝚗𝚎𝚛`, THEME.divider, winnerLines, `🎁 Prize : ${esc(game.prize)}`, THEME.divider, `📌 Cara claim:`, `DM @PlatoMyBot`, `<code>/claim [Link Friend Plato] [Item List]</code>`].join(NL), { parse_mode: "HTML" }).catch(() => null);
     if (rerollMsg) giveaways.set(rerollMsg.message_id, game);
 
-    await bot.telegram
-      .sendMessage(
-        LOG_CHAT_ID,
-        [
-          `🔄 𝚁𝚎𝚛𝚘𝚕𝚕 𝙻𝚘𝚐`,
-          THEME.divider,
-          `🎁 Prize   : ${esc(game.prize)}`,
-          `🏆 Pemenang Baru:
-${winnerLines}`,
-        ].join(NL),
-        { parse_mode: "HTML", message_thread_id: LOG_TOPICS.giveaway }
-      )
-      .catch(() => {});
+    await bot.telegram.sendMessage(LOG_CHAT_ID, [`🔄 𝚁𝚎𝚛𝚘𝚕𝚕 𝙻𝚘𝚐`, THEME.divider, `🎁 Prize   : ${esc(game.prize)}`, `🏆 Pemenang Baru:
+${winnerLines}`].join(NL), { parse_mode: "HTML", message_thread_id: LOG_TOPICS.giveaway }).catch(() => {});
   }
 
   bot.command("giveaway", (ctx) => handleCreateGiveaway(ctx, ctx.message.text, null, false));
   bot.command("reroll", (ctx) => handleReroll(ctx, ctx.message.text, ctx.message.reply_to_message?.message_id, false));
 
-  // ================= CHANNEL POST HANDLER =================
   bot.on("channel_post", async (ctx) => {
     const post = ctx.channelPost;
     const rawText = (post.text || post.caption || "").trim();
     if (!rawText) return;
-
     const photoFileId = post.photo ? post.photo[post.photo.length - 1].file_id : null;
-
-    if (/^\/giveaway(?:@\w+)?(?:\s|$)/i.test(rawText)) {
-      await bot.telegram.deleteMessage(ctx.chat.id, post.message_id).catch(() => {});
-      return handleCreateGiveaway(ctx, rawText, photoFileId, true);
-    }
-
-    if (/^\/reroll(?:@\w+)?(?:\s|$)/i.test(rawText)) {
-      await bot.telegram.deleteMessage(ctx.chat.id, post.message_id).catch(() => {});
-      return handleReroll(ctx, rawText, post.reply_to_message?.message_id, true);
-    }
-
-    if (/^\/chatid(?:@\w+)?(?:\s|$)/i.test(rawText)) {
-      await bot.telegram.deleteMessage(ctx.chat.id, post.message_id).catch(() => {});
-      return bot.telegram
-        .sendMessage(ctx.chat.id, `🆔 Channel ID: <code>${ctx.chat.id}</code>`, { parse_mode: "HTML" })
-        .catch(() => {});
-    }
+    if (/^\/giveaway(?:@\w+)?(?:\s|$)/i.test(rawText)) { await bot.telegram.deleteMessage(ctx.chat.id, post.message_id).catch(() => {}); return handleCreateGiveaway(ctx, rawText, photoFileId, true); }
+    if (/^\/reroll(?:@\w+)?(?:\s|$)/i.test(rawText)) { await bot.telegram.deleteMessage(ctx.chat.id, post.message_id).catch(() => {}); return handleReroll(ctx, rawText, post.reply_to_message?.message_id, true); }
+    if (/^\/chatid(?:@\w+)?(?:\s|$)/i.test(rawText)) { await bot.telegram.deleteMessage(ctx.chat.id, post.message_id).catch(() => {}); return bot.telegram.sendMessage(ctx.chat.id, `🆔 Channel ID: <code>${ctx.chat.id}</code>`, { parse_mode: "HTML" }).catch(() => {}); }
   });
 
-  // ================= PHOTO HANDLER =================
   bot.on("photo", (ctx, next) => {
     const caption = (ctx.message.caption || "").trim();
     const photoFileId = ctx.message.photo[ctx.message.photo.length - 1].file_id;
-
-    if (/^\/register(?:@\w+)?(?:\s|$)/i.test(caption)) {
-      return handleRegister(ctx, caption, { type: "photo", fileId: photoFileId });
-    }
-    if (/^\/submit(?:@\w+)?(?:\s|$)/i.test(caption)) {
-      return handleSubmission(ctx, caption, { type: "photo", fileId: photoFileId });
-    }
-    if (/^\/report(?:@\w+)?(?:\s|$)/i.test(caption)) {
-      return handleReport(ctx, caption, { type: "photo", fileId: photoFileId });
-    }
-    if (/^\/giveaway(?:@\w+)?(?:\s|$)/i.test(caption)) {
-      return handleCreateGiveaway(ctx, caption, photoFileId, false);
-    }
-    if (/^\/suggest(?:ion)?(?:@\w+)?(?:\s|$)/i.test(caption)) {
-      return handleSuggestion(ctx, caption, { type: "photo", fileId: photoFileId });
-    }
+    if (/^\/register(?:@\w+)?(?:\s|$)/i.test(caption)) return handleRegister(ctx, caption, { type: "photo", fileId: photoFileId });
+    if (/^\/submit(?:@\w+)?(?:\s|$)/i.test(caption)) return handleSubmission(ctx, caption, { type: "photo", fileId: photoFileId });
+    if (/^\/report(?:@\w+)?(?:\s|$)/i.test(caption)) return handleReport(ctx, caption, { type: "photo", fileId: photoFileId });
+    if (/^\/giveaway(?:@\w+)?(?:\s|$)/i.test(caption)) return handleCreateGiveaway(ctx, caption, photoFileId, false);
+    if (/^\/suggest(?:ion)?(?:@\w+)?(?:\s|$)/i.test(caption)) return handleSuggestion(ctx, caption, { type: "photo", fileId: photoFileId });
     return next();
   });
 
-  // ================= TEXT HANDLER (REJECT REASON & GIVEAWAY PM) =================
   bot.on("text", async (ctx) => {
     const replyToId = ctx.message.reply_to_message?.message_id;
     const threadId = ctx.message.message_thread_id || 0;
-    const job =
-      (replyToId && pendingRejects.get(String(replyToId))) ||
-      pendingRejects.get(`user:${ctx.from.id}:${threadId}`);
+    const job = (replyToId && pendingRejects.get(String(replyToId))) || pendingRejects.get(`user:${ctx.from.id}:${threadId}`);
 
     if (job && isTgAdmin(ctx) && String(ctx.chat.id) === String(job.logChatId)) {
       pendingRejects.delete(String(job.promptMsgId));
       pendingRejects.delete(`user:${job.adminId}:${job.threadId || 0}`);
-
       const rawMsg = ctx.message.text.trim();
       await bot.telegram.deleteMessage(job.logChatId, job.promptMsgId).catch(() => {});
       await bot.telegram.deleteMessage(job.logChatId, ctx.message.message_id).catch(() => {});
-
       if (/^\/batal/i.test(rawMsg)) return;
 
-      const reason = rawMsg === "-" ? "" : rawMsg.slice(0, 400);
-      const safeReason = esc(reason);
+      const safeReason = esc(rawMsg === "-" ? "" : rawMsg.slice(0, 400));
       const statusText = `❎ Tidak Diterima (${esc(job.adminName)})`;
 
       if (job.type === "claim") {
         const claim = claims.get(job.id);
         if (!claim || claim.done) return;
         claim.done = true;
-
-        await bot.telegram
-          .editMessageText(
-            job.logChatId,
-            job.logMsgId,
-            undefined,
-            MESSAGES.claimRequest(
-              claim.userId,
-              esc(claim.userName),
-              esc(claim.platoId),
-              esc(claim.platoLink),
-              esc(claim.item),
-              esc(claim.giveawayTitle),
-              statusText,
-              safeReason
-            ),
-            { parse_mode: "HTML", disable_web_page_preview: true }
-          )
-          .catch(() => {});
-
-        await bot.telegram
-          .sendMessage(
-            claim.originChatId,
-            MESSAGES.claimRejectedUser(claim.userId, esc(claim.userName), esc(claim.item), safeReason),
-            { parse_mode: "HTML" }
-          )
-          .catch(() => {});
+        await bot.telegram.editMessageText(job.logChatId, job.logMsgId, undefined, MESSAGES.claimRequest(claim.userId, esc(claim.userName), esc(claim.platoId), esc(claim.platoLink), esc(claim.item), esc(claim.giveawayTitle), statusText, safeReason), { parse_mode: "HTML", disable_web_page_preview: true }).catch(() => {});
+        await bot.telegram.sendMessage(claim.originChatId, MESSAGES.claimRejectedUser(claim.userId, esc(claim.userName), esc(claim.item), safeReason), { parse_mode: "HTML" }).catch(() => {});
         return;
       }
 
@@ -1121,59 +771,28 @@ ${winnerLines}`,
         const report = reports.get(job.id);
         if (!report || report.done) return;
         report.done = true;
-
-        const lines = [
-          `${THEME.alert} 𝚁𝚎𝚙𝚘𝚛𝚝`,
-          THEME.divider,
-          `👤 Pelapor : ${mention(report.userId, report.userName)} (<code>${esc(report.reporterPlatoId)}</code>)`,
-          `🎮 ID      : <code>${esc(report.platoId)}</code>`,
-          `📝 Sebab   : ${esc(report.reason)}`,
-          `⏳ Status  : ${statusText}`,
-        ];
+        const lines = [`${THEME.alert} 𝚁𝚎𝚙𝚘𝚛𝚝`, THEME.divider, `👤 Pelapor : ${mention(report.userId, report.userName)} (<code>${esc(report.reporterPlatoId)}</code>)`, `🎮 ID      : <code>${esc(report.platoId)}</code>`, `📝 Sebab   : ${esc(report.reason)}`, `⏳ Status  : ${statusText}`];
         if (safeReason) lines.push(`💬 Nota    : ${safeReason}`);
-        const updatedText = lines.join(NL);
-
-        if (job.hasMedia) {
-          await bot.telegram.editMessageCaption(job.logChatId, job.logMsgId, undefined, updatedText, { parse_mode: "HTML" }).catch(() => {});
-        } else {
-          await bot.telegram.editMessageText(job.logChatId, job.logMsgId, undefined, updatedText, { parse_mode: "HTML" }).catch(() => {});
-        }
-
-        const userMsg = safeReason
-          ? `❎ ${mention(report.userId, report.userName)}, laporan untuk ID Plato <code>${esc(report.platoId)}</code> tidak diterima.
-💬 Sebab : ${safeReason}`
-          : `❎ ${mention(report.userId, report.userName)}, laporan untuk ID Plato <code>${esc(report.platoId)}</code> tidak diterima.`;
-
+        if (job.hasMedia) await bot.telegram.editMessageCaption(job.logChatId, job.logMsgId, undefined, lines.join(NL), { parse_mode: "HTML" }).catch(() => {});
+        else await bot.telegram.editMessageText(job.logChatId, job.logMsgId, undefined, lines.join(NL), { parse_mode: "HTML" }).catch(() => {});
+        sheetUpdateStatus(SHEET_TABS.report, report.sheetRow, "F", "G", "❎ Ditolak", job.adminName);
+        const userMsg = safeReason ? `❎ ${mention(report.userId, report.userName)}, laporan untuk ID Plato <code>${esc(report.platoId)}</code> tidak diterima.
+💬 Sebab : ${safeReason}` : `❎ ${mention(report.userId, report.userName)}, laporan untuk ID Plato <code>${esc(report.platoId)}</code> tidak diterima.`;
         await bot.telegram.sendMessage(report.originChatId, userMsg, { parse_mode: "HTML" }).catch(() => {});
         return;
       }
 
       if (job.type === "suggestion") {
-        const sug = suggestions.get(id);
+        const sug = suggestions.get(job.id);
         if (!sug || sug.done) return;
         sug.done = true;
-
-        const lines = [
-          `🌷 𝙲𝚊𝚍𝚊𝚗𝚐𝚊𝚗`,
-          THEME.divider,
-          `👤 Daripada  : ${mention(sug.userId, sug.userName)} (<code>${esc(sug.senderPlatoId)}</code>)`,
-          `📝 Cadangan : ${esc(sug.text)}`,
-          `⏳ Status   : ${statusText}`,
-        ];
+        const lines = [`🌷 𝙲𝚊𝚍𝚊𝚗𝚐𝚊𝚗`, THEME.divider, `👤 Daripada  : ${mention(sug.userId, sug.userName)} (<code>${esc(sug.senderPlatoId)}</code>)`, `📝 Cadangan : ${esc(sug.text)}`, `⏳ Status   : ${statusText}`];
         if (safeReason) lines.push(`💬 Nota     : ${safeReason}`);
-        const updatedText = lines.join(NL);
-
-        if (job.hasMedia) {
-          await bot.telegram.editMessageCaption(job.logChatId, job.logMsgId, undefined, updatedText, { parse_mode: "HTML" }).catch(() => {});
-        } else {
-          await bot.telegram.editMessageText(job.logChatId, job.logMsgId, undefined, updatedText, { parse_mode: "HTML" }).catch(() => {});
-        }
-
-        const userMsg = safeReason
-          ? `❎ ${mention(sug.userId, sug.userName)}, cadangan anda tidak diterima.
-💬 Sebab : ${safeReason}`
-          : `❎ ${mention(sug.userId, sug.userName)}, cadangan anda tidak diterima.`;
-
+        if (job.hasMedia) await bot.telegram.editMessageCaption(job.logChatId, job.logMsgId, undefined, lines.join(NL), { parse_mode: "HTML" }).catch(() => {});
+        else await bot.telegram.editMessageText(job.logChatId, job.logMsgId, undefined, lines.join(NL), { parse_mode: "HTML" }).catch(() => {});
+        sheetUpdateStatus(SHEET_TABS.suggestion, sug.sheetRow, "E", "F", "❎ Ditolak", job.adminName);
+        const userMsg = safeReason ? `❎ ${mention(sug.userId, sug.userName)}, cadangan anda tidak diterima.
+💬 Sebab : ${safeReason}` : `❎ ${mention(sug.userId, sug.userName)}, cadangan anda tidak diterima.`;
         await bot.telegram.sendMessage(sug.originChatId, userMsg, { parse_mode: "HTML" }).catch(() => {});
         return;
       }
@@ -1181,17 +800,11 @@ ${winnerLines}`,
 
     const gwyId = userRegistrationState.get(ctx.from.id);
     if (!gwyId) return;
-
     const game = giveaways.get(gwyId);
-    if (!game || game.ended) {
-      userRegistrationState.delete(ctx.from.id);
-      return ctx.reply("❌ Maaf, giveaway ini telah pun tamat.");
-    }
+    if (!game || game.ended) { userRegistrationState.delete(ctx.from.id); return ctx.reply("❌ Maaf, giveaway ini telah pun tamat."); }
 
     const platoId = ctx.message.text.trim();
-    if (platoId.startsWith("/")) {
-      return ctx.reply("⚠️ ID Plato tidak boleh bermula dengan command `/`. Sila taip ID Plato yang betul:");
-    }
+    if (platoId.startsWith("/")) return ctx.reply("⚠️ ID Plato tidak boleh bermula dengan command `/`. Sila taip ID Plato yang betul:");
 
     const name = ctx.from.first_name || ctx.from.username || String(ctx.from.id);
     game.participants.set(ctx.from.id, { name, platoId });
@@ -1199,24 +812,19 @@ ${winnerLines}`,
     userRegistrationState.delete(ctx.from.id);
 
     await ctx.reply(MESSAGES.registrationSuccess(esc(platoId), esc(game.prize)), { parse_mode: "HTML" });
-
-    if (game.updateMsg) {
-      await game.updateMsg(false);
-    }
+    if (game.updateMsg) await game.updateMsg(false);
   });
 
-  bot.telegram
-    .setMyCommands([
-      { command: "claim", description: "Claim Giveaway (/claim Link_Plato Item)" },
-      { command: "register", description: "Event Registration (/register ID Link + Gambar)" },
-      { command: "submit", description: "Event Submit (/submit Jawapan + Gambar)" },
-      { command: "report", description: "Report Bug/Player (/report ID_Plato Sebab)" },
-      { command: "suggest", description: "Suggestions (/suggest Cadangan)" },
-      { command: "help", description: "Bot Helper" },
-      { command: "giveaway", description: "[Admin] Mulakan Giveaway" },
-      { command: "reroll", description: "[Admin] Reroll pemenang giveaway" },
-    ])
-    .catch(() => {});
+  bot.telegram.setMyCommands([
+    { command: "claim", description: "Claim Giveaway (/claim Link_Plato Item)" },
+    { command: "register", description: "Event Registration (/register ID Link + Gambar)" },
+    { command: "submit", description: "Event Submit (/submit Jawapan + Gambar)" },
+    { command: "report", description: "Report Bug/Player (/report ID_Plato Sebab)" },
+    { command: "suggest", description: "Suggestions (/suggest Cadangan)" },
+    { command: "help", description: "Bot Helper" },
+    { command: "giveaway", description: "[Admin] Mulakan Giveaway" },
+    { command: "reroll", description: "[Admin] Reroll pemenang giveaway" },
+  ]).catch(() => {});
 
   bot.launch().then(() => console.log("✅ Bot Telegram berjaya dihidupkan!"));
 
