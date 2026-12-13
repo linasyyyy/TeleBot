@@ -121,8 +121,7 @@ const MESSAGES = {
 
   claimRejectedUser: (userId, userName, item, reason) =>
     reason
-      ? `❎ Maaf <a href="tg://user?id=${userId}">${userName}</a>, claim untuk <b>${item}</b> tidak diterima.
-💬 Sebab : ${reason}`
+      ? `❎ Maaf <a href="tg://user?id=${userId}">${userName}</a>, claim untuk <b>${item}</b> tidak diterima.${NL}💬 Sebab : ${reason}`
       : `❎ Maaf <a href="tg://user?id=${userId}">${userName}</a>, claim untuk <b>${item}</b> tidak diterima. Sila hubungi admin.`
 };
 
@@ -169,9 +168,9 @@ async function getGoogleToken() {
 
     if (process.env.GOOGLE_KEY_JSON) {
       const creds = JSON.parse(process.env.GOOGLE_KEY_JSON);
-      if (creds.private_key) creds.private_key = creds.private_key.replace(/\
-/g, "
-");
+      if (creds.private_key) {
+        creds.private_key = creds.private_key.split(String.fromCharCode(92) + "n").join(NL);
+      }
       options.credentials = creds;
     } else if (fs.existsSync(GOOGLE_KEY_PATH)) {
       options.keyFile = GOOGLE_KEY_PATH;
@@ -332,8 +331,7 @@ export function startTelegramBot() {
   bot.command("chatid", (ctx) => {
     if (!isTgAdmin(ctx)) return;
     const threadId = ctx.message?.message_thread_id;
-    const extraInfo = threadId ? `
-🧵 Topic ID: <code>${threadId}</code>` : "";
+    const extraInfo = threadId ? `${NL}🧵 Topic ID: <code>${threadId}</code>` : "";
     return ctx.reply(`🆔 Chat ID: <code>${ctx.chat.id}</code>${extraInfo}`, { parse_mode: "HTML" });
   });
 
@@ -343,8 +341,7 @@ export function startTelegramBot() {
     const prompt = await bot.telegram
       .sendMessage(
         logChatId,
-        `💬 <b>${esc(adminName)}</b>, sila <b>Reply</b> mesej ini dengan sebab penolakan untuk dihantar kepada pemain.
-<i>(Taip <code>-</code> jika tiada sebab, atau <code>/batal</code> untuk batal)</i>`,
+        `💬 <b>${esc(adminName)}</b>, sila <b>Reply</b> mesej ini dengan sebab penolakan untuk dihantar kepada pemain.${NL}<i>(Taip <code>-</code> jika tiada sebab, atau <code>/batal</code> untuk batal)</i>`,
         { parse_mode: "HTML", message_thread_id: threadId, reply_markup: { force_reply: true, selective: true } }
       )
       .catch(() => null);
@@ -384,8 +381,7 @@ export function startTelegramBot() {
       .catch((err) => { console.error("Gagal hantar register log:", err); return null; });
     if (!sent) return ctx.reply("❌ Gagal menghantar pendaftaran ke Log Channel.");
 
-    sheetAppendRow(SHEET_TABS.register, "E", [getTodayMY(), userName, playersText, links.join("
-") || "-"]);
+    sheetAppendRow(SHEET_TABS.register, "E", [getTodayMY(), userName, playersText, links.join(NL) || "-"]);
 
     return ctx.reply(`✅ Terima kasih ${mention(ctx.from.id, userName)}! Pendaftaran anda telah direkodkan.`, {
       parse_mode: "HTML", reply_to_message_id: ctx.message.message_id
@@ -683,8 +679,7 @@ export function startTelegramBot() {
       const winMsg = await bot.telegram.sendMessage(game.chatId, MESSAGES.giveawayWinners(esc(prize), winnerLines), { parse_mode: "HTML" }).catch(() => null);
       if (winMsg) giveaways.set(winMsg.message_id, game);
 
-      await bot.telegram.sendMessage(LOG_CHAT_ID, [`🗂️ 𝙶𝚒𝚟𝚎𝚊𝚠𝚊𝚢 𝙻𝚘𝚐`, THEME.divider, `🎁 Prize   : ${esc(prize)}`, `👥 Peserta : ${entries.length}`, `🏆 Pemenang:
-${winnerLines}`].join(NL), { parse_mode: "HTML", message_thread_id: LOG_TOPICS.giveaway }).catch(() => {});
+      await bot.telegram.sendMessage(LOG_CHAT_ID, [`🗂️ 𝙶𝚒𝚟𝚎𝚊𝚠𝚊𝚢 𝙻𝚘𝚐`, THEME.divider, `🎁 Prize   : ${esc(prize)}`, `👥 Peserta : ${entries.length}`, `🏆 Pemenang:${NL}${winnerLines}`].join(NL), { parse_mode: "HTML", message_thread_id: LOG_TOPICS.giveaway }).catch(() => {});
     }, mins * 60 * 1000);
   }
 
@@ -714,8 +709,7 @@ ${winnerLines}`].join(NL), { parse_mode: "HTML", message_thread_id: LOG_TOPICS.g
     const rerollMsg = await bot.telegram.sendMessage(ctx.chat.id, [`🔄 𝚁𝚎𝚛𝚘𝚕𝚕 𝚆𝚒𝚗𝚗𝚎𝚛`, THEME.divider, winnerLines, `🎁 Prize : ${esc(game.prize)}`, THEME.divider, `📌 Cara claim:`, `DM @PlatoMyBot`, `<code>/claim [Link Friend Plato] [Item List]</code>`].join(NL), { parse_mode: "HTML" }).catch(() => null);
     if (rerollMsg) giveaways.set(rerollMsg.message_id, game);
 
-    await bot.telegram.sendMessage(LOG_CHAT_ID, [`🔄 𝚁𝚎𝚛𝚘𝚕𝚕 𝙻𝚘𝚐`, THEME.divider, `🎁 Prize   : ${esc(game.prize)}`, `🏆 Pemenang Baru:
-${winnerLines}`].join(NL), { parse_mode: "HTML", message_thread_id: LOG_TOPICS.giveaway }).catch(() => {});
+    await bot.telegram.sendMessage(LOG_CHAT_ID, [`🔄 𝚁𝚎𝚛𝚘𝚕𝚕 𝙻𝚘𝚐`, THEME.divider, `🎁 Prize   : ${esc(game.prize)}`, `🏆 Pemenang Baru:${NL}${winnerLines}`].join(NL), { parse_mode: "HTML", message_thread_id: LOG_TOPICS.giveaway }).catch(() => {});
   }
 
   bot.command("giveaway", (ctx) => handleCreateGiveaway(ctx, ctx.message.text, null, false));
@@ -776,8 +770,7 @@ ${winnerLines}`].join(NL), { parse_mode: "HTML", message_thread_id: LOG_TOPICS.g
         if (job.hasMedia) await bot.telegram.editMessageCaption(job.logChatId, job.logMsgId, undefined, lines.join(NL), { parse_mode: "HTML" }).catch(() => {});
         else await bot.telegram.editMessageText(job.logChatId, job.logMsgId, undefined, lines.join(NL), { parse_mode: "HTML" }).catch(() => {});
         sheetUpdateStatus(SHEET_TABS.report, report.sheetRow, "F", "G", "❎ Ditolak", job.adminName);
-        const userMsg = safeReason ? `❎ ${mention(report.userId, report.userName)}, laporan untuk ID Plato <code>${esc(report.platoId)}</code> tidak diterima.
-💬 Sebab : ${safeReason}` : `❎ ${mention(report.userId, report.userName)}, laporan untuk ID Plato <code>${esc(report.platoId)}</code> tidak diterima.`;
+        const userMsg = safeReason ? `❎ ${mention(report.userId, report.userName)}, laporan untuk ID Plato <code>${esc(report.platoId)}</code> tidak diterima.${NL}💬 Sebab : ${safeReason}` : `❎ ${mention(report.userId, report.userName)}, laporan untuk ID Plato <code>${esc(report.platoId)}</code> tidak diterima.`;
         await bot.telegram.sendMessage(report.originChatId, userMsg, { parse_mode: "HTML" }).catch(() => {});
         return;
       }
@@ -791,8 +784,7 @@ ${winnerLines}`].join(NL), { parse_mode: "HTML", message_thread_id: LOG_TOPICS.g
         if (job.hasMedia) await bot.telegram.editMessageCaption(job.logChatId, job.logMsgId, undefined, lines.join(NL), { parse_mode: "HTML" }).catch(() => {});
         else await bot.telegram.editMessageText(job.logChatId, job.logMsgId, undefined, lines.join(NL), { parse_mode: "HTML" }).catch(() => {});
         sheetUpdateStatus(SHEET_TABS.suggestion, sug.sheetRow, "E", "F", "❎ Ditolak", job.adminName);
-        const userMsg = safeReason ? `❎ ${mention(sug.userId, sug.userName)}, cadangan anda tidak diterima.
-💬 Sebab : ${safeReason}` : `❎ ${mention(sug.userId, sug.userName)}, cadangan anda tidak diterima.`;
+        const userMsg = safeReason ? `❎ ${mention(sug.userId, sug.userName)}, cadangan anda tidak diterima.${NL}💬 Sebab : ${safeReason}` : `❎ ${mention(sug.userId, sug.userName)}, cadangan anda tidak diterima.`;
         await bot.telegram.sendMessage(sug.originChatId, userMsg, { parse_mode: "HTML" }).catch(() => {});
         return;
       }
