@@ -36,7 +36,19 @@ const DISCORD_WEBHOOK_URL = process.env.DISCORD_WEBHOOK_URL || "";
 const DISCORD_ROLE_ID = (process.env.DISCORD_ROLE_ID || "1560182394651148289").trim();
 const SOURCE_CHANNEL = "bmplato";
 const MIRROR_INTERVAL_MS = 5 * 60 * 1000; // 5 minit
+const LAST_POST_FILE = "./last_post_id.txt";
+
 let lastMirroredPostId = 0;
+try {
+  if (fs.existsSync(LAST_POST_FILE)) {
+    lastMirroredPostId = parseInt(fs.readFileSync(LAST_POST_FILE, "utf8").trim(), 10) || 0;
+  }
+} catch {}
+
+function saveLastPostId(id) {
+  lastMirroredPostId = id;
+  try { fs.writeFileSync(LAST_POST_FILE, String(id), "utf8"); } catch {}
+}
 
 const GOOGLE_KEY_PATH = "./google-key.json";
 const GOOGLE_SHEET_ID = process.env.GOOGLE_SHEET_ID || "1-f-UIvEGJPLGK1y1HM7qUWfCJL0hPdkmwWX1SdT7IW4";
@@ -181,7 +193,10 @@ function decodeHtml(str) {
 }
 
 async function checkAndMirrorChannel() {
-  if (!DISCORD_WEBHOOK_URL) return;
+  if (!DISCORD_WEBHOOK_URL) {
+    console.log("⚠️ DISCORD_WEBHOOK_URL tiada dalam Variables Wispbyte!");
+    return;
+  }
   try {
     const res = await fetch(`https://t.me/s/${SOURCE_CHANNEL}`, {
       headers: { "User-Agent": "Mozilla/5.0" },
@@ -208,10 +223,11 @@ async function checkAndMirrorChannel() {
     posts.sort((a, b) => a.id - b.id);
     if (posts.length === 0) return;
 
+    // Kali pertama jalan: ambil 1 post terakhir sahaja supaya post tadi terus masuk Discord
     if (lastMirroredPostId === 0) {
-      lastMirroredPostId = posts[posts.length - 1].id;
-      console.log(`📡 Memantau @${SOURCE_CHANNEL} setiap 5 minit (mula selepas post #${lastMirroredPostId})`);
-      return;
+      const prevId = posts.length >= 2 ? posts[posts.length - 2].id : 0;
+      saveLastPostId(prevId);
+      console.log(`📡 Memantau @${SOURCE_CHANNEL} setiap 5 minit (ambil 1 post terakhir)`);
     }
 
     const webhookUrl = DISCORD_WEBHOOK_URL.includes("?")
@@ -220,32 +236,16 @@ async function checkAndMirrorChannel() {
 
     for (const p of posts.filter((x) => x.id > lastMirroredPostId)) {
       const containerItems = [];
-      if (p.text) {
-        containerItems.push({ type: 10, content: p.text.slice(0, 3800) });
-      }
-      if (p.imageUrl) {
-        containerItems.push({ type: 12, items: [{ media: { url: p.imageUrl } }] });
-      }
+      if (p.text) containerItems.push({ type: 10, content: p.text.slice(0, 3800) });
+      if (p.imageUrl) containerItems.push({ type: 12, items: [{ media: { url: p.imageUrl } }] });
+      if (containerItems.length === 0) continue;
 
       const topComponents = [];
-      if (DISCORD_ROLE_ID) {
-        topComponents.push({ type: 10, content: `<@&${DISCORD_ROLE_ID}>` });
-      }
-
-      // Container tanpa warna
+      if (DISCORD_ROLE_ID) topComponents.push({ type: 10, content: `<@&${DISCORD_ROLE_ID}>` });
       topComponents.push({ type: 17, components: containerItems });
-
-      // Button terus ke Telegram Channel di bawah post
       topComponents.push({
         type: 1,
-        components: [
-          {
-            type: 2,
-            style: 5,
-            label: "📢 Telegram Channel",
-            url: p.url,
-          },
-        ],
+        components: [{ type: 2, style: 5, label: "📢 Telegram Channel", url: p.url }],
       });
 
       const dcRes = await fetch(webhookUrl, {
@@ -261,7 +261,8 @@ async function checkAndMirrorChannel() {
       if (!dcRes.ok) {
         console.error("Ralat Discord Webhook:", dcRes.status, await dcRes.text());
       } else {
-        lastMirroredPostId = p.id;
+        saveLastPostId(p.id);
+        console.log(`✅ Post #${p.id} berjaya dihantar ke Discord!`);
       }
     }
   } catch (err) {
@@ -928,11 +929,10 @@ export function startTelegramBot() {
     { command: "reroll", description: "[Admin] Reroll pemenang giveaway" },
   ]).catch(() => {});
 
-  bot.launch().then(() => {
-    console.log("✅ Bot Telegram berjaya dihidupkan!");
-    checkAndMirrorChannel();
-    setInterval(checkAndMirrorChannel, MIRROR_INTERVAL_MS);
-  });
+  checkAndMirrorChannel();
+  setInterval(checkAndMirrorChannel, MIRROR_INTERVAL_MS);
+
+  bot.launch(() => console.log("✅ Bot Telegram berjaya dihidupkan!"));
 
   const shutdown = async (signal) => {
     try { bot.stop(signal); } catch {}
