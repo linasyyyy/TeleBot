@@ -32,6 +32,12 @@ const LOG_TOPICS = {
   submission: 81,
 };
 
+const DISCORD_WEBHOOK_URL = process.env.DISCORD_WEBHOOK_URL || "";
+const DISCORD_ROLE_ID = (process.env.DISCORD_ROLE_ID || "1560182394651148289").trim();
+const SOURCE_CHANNEL = "bmplato";
+const MIRROR_INTERVAL_MS = 5 * 60 * 1000; // 5 minit
+let lastMirroredPostId = 0;
+
 const GOOGLE_KEY_PATH = "./google-key.json";
 const GOOGLE_SHEET_ID = process.env.GOOGLE_SHEET_ID || "1-f-UIvEGJPLGK1y1HM7qUWfCJL0hPdkmwWX1SdT7IW4";
 const SHEET_TABS = {
@@ -159,7 +165,111 @@ function pickRandom(arr, n) {
   return copy.slice(0, n);
 }
 
-// ================= GOOGLE SHEETS API (SEMUA TAB) =================
+// ================= MIRROR @bmplato → DISCORD (COMPONENTS V2) =================
+function decodeHtml(str) {
+  return str
+    .replace(/<br\s*\/?>/gi, NL)
+    .replace(/<\/p>/gi, NL)
+    .replace(/<[^>]+>/g, "")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+    .trim();
+}
+
+async function checkAndMirrorChannel() {
+  if (!DISCORD_WEBHOOK_URL) return;
+  try {
+    const res = await fetch(`https://t.me/s/${SOURCE_CHANNEL}`, {
+      headers: { "User-Agent": "Mozilla/5.0" },
+    });
+    if (!res.ok) return;
+    const html = await res.text();
+    const blocks = html.split('<div class="tgme_widget_message_wrap');
+    const posts = [];
+
+    for (const block of blocks.slice(1)) {
+      const idMatch = block.match(new RegExp(`data-post="${SOURCE_CHANNEL}/(\\d+)"`, "i"));
+      if (!idMatch) continue;
+      const id = parseInt(idMatch[1], 10);
+
+      const textMatch = block.match(/<div class="tgme_widget_message_text[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
+      const text = textMatch ? decodeHtml(textMatch[1]) : "";
+
+      const imgMatch = block.match(/tgme_widget_message_photo_wrap[\s\S]*?background-image:url\('([^']+)'\)/i);
+      const imageUrl = imgMatch ? imgMatch[1] : null;
+
+      if (text || imageUrl) posts.push({ id, text, imageUrl, url: `https://t.me/${SOURCE_CHANNEL}/${id}` });
+    }
+
+    posts.sort((a, b) => a.id - b.id);
+    if (posts.length === 0) return;
+
+    if (lastMirroredPostId === 0) {
+      lastMirroredPostId = posts[posts.length - 1].id;
+      console.log(`📡 Memantau @${SOURCE_CHANNEL} setiap 5 minit (mula selepas post #${lastMirroredPostId})`);
+      return;
+    }
+
+    const webhookUrl = DISCORD_WEBHOOK_URL.includes("?")
+      ? `${DISCORD_WEBHOOK_URL}&with_components=true`
+      : `${DISCORD_WEBHOOK_URL}?with_components=true`;
+
+    for (const p of posts.filter((x) => x.id > lastMirroredPostId)) {
+      const containerItems = [];
+      if (p.text) {
+        containerItems.push({ type: 10, content: p.text.slice(0, 3800) });
+      }
+      if (p.imageUrl) {
+        containerItems.push({ type: 12, items: [{ media: { url: p.imageUrl } }] });
+      }
+
+      const topComponents = [];
+      if (DISCORD_ROLE_ID) {
+        topComponents.push({ type: 10, content: `<@&${DISCORD_ROLE_ID}>` });
+      }
+
+      // Container tanpa warna
+      topComponents.push({ type: 17, components: containerItems });
+
+      // Button terus ke Telegram Channel di bawah post
+      topComponents.push({
+        type: 1,
+        components: [
+          {
+            type: 2,
+            style: 5,
+            label: "📢 Telegram Channel",
+            url: p.url,
+          },
+        ],
+      });
+
+      const dcRes = await fetch(webhookUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          flags: 32768,
+          components: topComponents,
+          allowed_mentions: DISCORD_ROLE_ID ? { roles: [DISCORD_ROLE_ID] } : { parse: [] },
+        }),
+      });
+
+      if (!dcRes.ok) {
+        console.error("Ralat Discord Webhook:", dcRes.status, await dcRes.text());
+      } else {
+        lastMirroredPostId = p.id;
+      }
+    }
+  } catch (err) {
+    console.error(`Ralat mirror @${SOURCE_CHANNEL}:`, err.message);
+  }
+}
+
+// ================= GOOGLE SHEETS API =================
 async function getGoogleToken() {
   if (!GOOGLE_SHEET_ID) return null;
   try {
@@ -616,7 +726,7 @@ export function startTelegramBot() {
     await bot.telegram.sendMessage(report.originChatId, `✅ ${mention(report.userId, report.userName)}, laporan untuk ID Plato <code>${esc(report.platoId)}</code> telah diterima dan selesai disemak.`, { parse_mode: "HTML" }).catch(() => {});
   });
 
-  // ================= GIVEAWAY & REROLL (GROUP & CHANNEL + TAB Giveaway) =================
+  // ================= GIVEAWAY & REROLL =================
   const buildJoinButton = (msgId, ctx) => {
     const botUsername = bot.botInfo?.username || ctx?.botInfo?.username || "";
     if (!botUsername) return {};
@@ -818,7 +928,11 @@ export function startTelegramBot() {
     { command: "reroll", description: "[Admin] Reroll pemenang giveaway" },
   ]).catch(() => {});
 
-  bot.launch().then(() => console.log("✅ Bot Telegram berjaya dihidupkan!"));
+  bot.launch().then(() => {
+    console.log("✅ Bot Telegram berjaya dihidupkan!");
+    checkAndMirrorChannel();
+    setInterval(checkAndMirrorChannel, MIRROR_INTERVAL_MS);
+  });
 
   const shutdown = async (signal) => {
     try { bot.stop(signal); } catch {}
