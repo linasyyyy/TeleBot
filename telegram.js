@@ -245,7 +245,13 @@ async function checkAndMirrorChannel() {
       topComponents.push({ type: 17, components: containerItems });
       topComponents.push({
         type: 1,
-        components: [{ type: 2, style: 5, label: "📢 Telegram Channel", url: p.url }],
+        components: [{
+          type: 2,
+          style: 5,
+          label: "Telegram Channel",
+          emoji: { id: "1582725542355017750", name: "telegram" },
+          url: p.url,
+        }],
       });
 
       const dcRes = await fetch(webhookUrl, {
