@@ -86,15 +86,13 @@ const THEME = {
 
 const MESSAGES = {
   helpText: [
-    `🎀 𝙼𝚎𝚗𝚞 𝚄𝚝𝚊𝚖𝚊`,
+    `🎀 𝙷𝚎𝚕𝚙`,
     THEME.divider,
-    `👤 𝙰𝚑𝚕𝚒`,
-    `• /claim <code>[Link_Plato] [Item list]</code> — Claim Giveaway`,
-    `• /register <code>[Plato ID] [Link_Plato] [+ Gambar (Optional)]</code> — Event Registration`,
-    `• /submit <code>[Jawapan] [+ Gambar (Optional)]</code> — Event Submit`,
-    `• /report <code>[ID_Plato] [Sebab]</code> — Report Bug/Player`,
-    `• /suggest <code>[Cadangan]</code> — Suggestions Item/Game/Event/Tour`,
-    `• /help — Bot Helper`,
+    `• Giveaway Claim — <code>/claim [Plato Friend Link] [List Item]</code>`,
+    `• Registration — <code>/register [Plato ID]</code>`,
+    `• Event — <code>/submit [Answer/Picture]</code>`,
+    `• Report Bug/Player — <code>/report [Report Info]</code>`,
+    `• Suggestions — <code>/suggest [Suggestion List]</code>`,
   ].join(NL),
 
   enterPlatoId: (prize) =>
@@ -432,6 +430,7 @@ export function startTelegramBot() {
   const giveaways = new Map();
   const claims = new Map();
   const reports = new Map();
+  const reportByLogMsgId = new Map();
   const suggestions = new Map();
   const userRegistrationState = new Map();
   const userPlatoIds = new Map();
@@ -782,6 +781,7 @@ export function startTelegramBot() {
       : await bot.telegram.sendMessage(targetChatId, text, { parse_mode: "HTML", message_thread_id: LOG_TOPICS.report, ...buttons }).catch(() => null);
 
     if (!sent) return ctx.reply("❌ Gagal hantar laporan ke group Admin.");
+    reportByLogMsgId.set(sent.message_id, report);
 
     report.sheetRow = await sheetAppendRow(SHEET_TABS.report, "G", [getTodayMY(), `${report.userName} (${report.reporterPlatoId})`, report.platoId, report.reason, "Menunggu", "-"]);
 
@@ -990,6 +990,28 @@ export function startTelegramBot() {
       }
     }
 
+    // Admin reply terus pada mesej log Report (Topik 5)
+    const targetReport = replyToId && reportByLogMsgId.get(replyToId);
+    if (targetReport && isTgAdmin(ctx) && String(ctx.chat.id) === String(REPORT_CHAT_ID || LOG_CHAT_ID)) {
+      const replyText = ctx.message.text.trim();
+      if (!replyText.startsWith("/")) {
+        await bot.telegram.sendMessage(
+          targetReport.originChatId,
+          [
+            `📩 𝙱𝚊𝚕𝚊𝚜𝚊𝚗 𝙰𝚍𝚖𝚒𝚗 (𝚁𝚎𝚙𝚘𝚛𝚝)`,
+            THEME.divider,
+            `👤 Kepada : ${mention(targetReport.userId, targetReport.userName)}`,
+            `🎮 ID     : <code>${esc(targetReport.platoId)}</code>`,
+            `💬 Mesej  : ${esc(replyText)}`,
+          ].join(NL),
+          { parse_mode: "HTML" }
+        ).catch(() => {});
+        return ctx.reply("✅ Balasan telah dihantar kepada pemain.", {
+          reply_to_message_id: ctx.message.message_id,
+        });
+      }
+    }
+
     const gwyId = userRegistrationState.get(ctx.from.id);
     if (!gwyId) return;
     const game = giveaways.get(gwyId);
@@ -1013,12 +1035,12 @@ export function startTelegramBot() {
   });
 
   bot.telegram.setMyCommands([
-    { command: "claim", description: "Claim Giveaway (/claim Link_Plato Item)" },
-    { command: "register", description: "Event Registration (/register ID Link + Gambar Optional)" },
-    { command: "submit", description: "Event Submit (/submit Jawapan + Gambar Optional)" },
-    { command: "report", description: "Report Bug/Player (/report ID_Plato Sebab)" },
-    { command: "suggest", description: "Suggestions (/suggest Cadangan)" },
-    { command: "help", description: "Bot Helper" },
+    { command: "claim", description: "Giveaway Claim - /claim [Plato Friend Link] [List Item]" },
+    { command: "register", description: "Registration - /register [Plato ID]" },
+    { command: "submit", description: "Event - /submit [Answer/Picture]" },
+    { command: "report", description: "Report Bug/Player - /report [Report Info]" },
+    { command: "suggest", description: "Suggestions - /suggest [Suggestion List]" },
+    { command: "help", description: "Help" },
   ]).catch(() => {});
 
   checkAndMirrorChannel();
