@@ -37,6 +37,10 @@ const DISCORD_ROLE_ID = (process.env.DISCORD_ROLE_ID || "1560182394651148289").t
 const SOURCE_CHANNEL = "bmplato";
 const MIRROR_INTERVAL_MS = 5 * 60 * 1000; // 5 minit
 const LAST_POST_FILE = "./last_post_id.txt";
+const BANNED_GWY_FILE = "./banned_gwy.json";
+
+let registrationOpen = false; // Default: TUTUP (guna /regopen untuk buka)
+let claimOpen = true;         // Default: BUKA (guna /claimclose untuk tutup, /claimopen untuk buka)
 
 let lastMirroredPostId = 0;
 try {
@@ -49,6 +53,21 @@ function saveLastPostId(id) {
   lastMirroredPostId = id;
   try { fs.writeFileSync(LAST_POST_FILE, String(id), "utf8"); } catch {}
 }
+
+// ================= SENARAI BAN GIVEAWAY =================
+const bannedGwyIds = new Set();
+try {
+  if (fs.existsSync(BANNED_GWY_FILE)) {
+    const arr = JSON.parse(fs.readFileSync(BANNED_GWY_FILE, "utf8"));
+    if (Array.isArray(arr)) arr.forEach((x) => bannedGwyIds.add(String(x).toLowerCase()));
+  }
+} catch {}
+
+function saveBannedGwy() {
+  try { fs.writeFileSync(BANNED_GWY_FILE, JSON.stringify([...bannedGwyIds], null, 2), "utf8"); } catch {}
+}
+
+const isBannedFromGiveaway = (val) => bannedGwyIds.has(String(val || "").trim().toLowerCase());
 
 const GOOGLE_KEY_PATH = "./google-key.json";
 const GOOGLE_SHEET_ID = process.env.GOOGLE_SHEET_ID || "1-f-UIvEGJPLGK1y1HM7qUWfCJL0hPdkmwWX1SdT7IW4";
@@ -71,16 +90,11 @@ const MESSAGES = {
     THEME.divider,
     `👤 𝙰𝚑𝚕𝚒`,
     `• /claim <code>[Link_Plato] [Item list]</code> — Claim Giveaway`,
-    `• /register <code>[Plato ID] [Link_Plato + Gambar]</code> — Event Registration`,
-    `• /submit <code>[Jawapan] [+ Gambar]</code> — Event Submit`,
+    `• /register <code>[Plato ID] [Link_Plato] [+ Gambar (Optional)]</code> — Event Registration`,
+    `• /submit <code>[Jawapan] [+ Gambar (Optional)]</code> — Event Submit`,
     `• /report <code>[ID_Plato] [Sebab]</code> — Report Bug/Player`,
     `• /suggest <code>[Cadangan]</code> — Suggestions Item/Game/Event/Tour`,
     `• /help — Bot Helper`,
-    ``,
-    `🛡️ 𝙰𝚍𝚖𝚒𝚗`,
-    `• /giveaway <code>[minit] [pemenang] [prize]</code>`,
-    `• /reroll <code>[bilangan]</code> — Reply Ga`,
-    `• /chatid — Semak ID group/channel`,
   ].join(NL),
 
   enterPlatoId: (prize) =>
@@ -207,12 +221,15 @@ async function checkAndMirrorChannel() {
     const posts = [];
 
     for (const block of blocks.slice(1)) {
+      if (block.includes("service_message")) continue;
+
       const idMatch = block.match(new RegExp(`data-post="${SOURCE_CHANNEL}/(\\d+)"`, "i"));
       if (!idMatch) continue;
       const id = parseInt(idMatch[1], 10);
 
       const textMatch = block.match(/<div class="tgme_widget_message_text[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
       const text = textMatch ? decodeHtml(textMatch[1]) : "";
+      if (/^pinned\s+(a\s+|«|")/i.test(text)) continue;
 
       const imgMatch = block.match(/tgme_widget_message_photo_wrap[\s\S]*?background-image:url\('([^']+)'\)/i);
       const imageUrl = imgMatch ? imgMatch[1] : null;
@@ -223,7 +240,6 @@ async function checkAndMirrorChannel() {
     posts.sort((a, b) => a.id - b.id);
     if (posts.length === 0) return;
 
-    // Kali pertama jalan: ambil 1 post terakhir sahaja supaya post tadi terus masuk Discord
     if (lastMirroredPostId === 0) {
       const prevId = posts.length >= 2 ? posts[posts.length - 2].id : 0;
       saveLastPostId(prevId);
@@ -427,6 +443,9 @@ export function startTelegramBot() {
   bot.start((ctx) => {
     const startPayload = ctx.startPayload;
     if (startPayload && startPayload.startsWith("join_gwy_")) {
+      if (isBannedFromGiveaway(ctx.from.id)) {
+        return ctx.reply("❌ Maaf, anda tidak dibenarkan menyertai giveaway ini.");
+      }
       const gwyId = startPayload.replace("join_gwy_", "");
       const game = giveaways.get(parseInt(gwyId, 10));
       if (!game || game.ended) return ctx.reply("❌ Maaf, giveaway ini telah tamat atau tidak ditemui.");
@@ -445,11 +464,63 @@ export function startTelegramBot() {
 
   bot.help((ctx) => ctx.reply(MESSAGES.helpText, { parse_mode: "HTML" }));
 
+  // ================= COMMAND RAHSIA ADMIN (TIADA DI MENU) =================
   bot.command("chatid", (ctx) => {
     if (!isTgAdmin(ctx)) return;
     const threadId = ctx.message?.message_thread_id;
     const extraInfo = threadId ? `${NL}🧵 Topic ID: <code>${threadId}</code>` : "";
     return ctx.reply(`🆔 Chat ID: <code>${ctx.chat.id}</code>${extraInfo}`, { parse_mode: "HTML" });
+  });
+
+  bot.command("gwban", (ctx) => {
+    if (!isTgAdmin(ctx)) return;
+    const target = ctx.message.text.replace(/^\/gwban(?:@\w+)?\s*/i, "").trim();
+    if (!target) return ctx.reply("💡 Contoh: <code>/gwban PlatoID_atau_TeleID</code>", { parse_mode: "HTML" });
+    bannedGwyIds.add(target.toLowerCase());
+    saveBannedGwy();
+    return ctx.reply(`🚫 <code>${esc(target)}</code> telah disekat daripada menyertai giveaway.`, { parse_mode: "HTML" });
+  });
+
+  bot.command("gwunban", (ctx) => {
+    if (!isTgAdmin(ctx)) return;
+    const target = ctx.message.text.replace(/^\/gwunban(?:@\w+)?\s*/i, "").trim();
+    if (!target) return ctx.reply("💡 Contoh: <code>/gwunban PlatoID_atau_TeleID</code>", { parse_mode: "HTML" });
+    if (!bannedGwyIds.delete(target.toLowerCase())) {
+      return ctx.reply(`⚠️ <code>${esc(target)}</code> tiada dalam senarai ban.`, { parse_mode: "HTML" });
+    }
+    saveBannedGwy();
+    return ctx.reply(`✅ Sekatan untuk <code>${esc(target)}</code> telah dibuka semula.`, { parse_mode: "HTML" });
+  });
+
+  bot.command("gwbanlist", (ctx) => {
+    if (!isTgAdmin(ctx)) return;
+    if (bannedGwyIds.size === 0) return ctx.reply("✅ Tiada ID yang disekat buat masa ini.");
+    const list = [...bannedGwyIds].map((id, i) => `${i + 1}. <code>${esc(id)}</code>`).join(NL);
+    return ctx.reply([`🚫 𝚂𝚎𝚗𝚊𝚛𝚊𝚒 𝙱𝚊𝚗 𝙶𝚒𝚟𝚎𝚊𝚠𝚊𝚢`, THEME.divider, list].join(NL), { parse_mode: "HTML" });
+  });
+
+  bot.command("regopen", (ctx) => {
+    if (!isTgAdmin(ctx)) return;
+    registrationOpen = true;
+    return ctx.reply("🔓 Pendaftaran event (<code>/register</code>) kini <b>DIBUKA</b>.", { parse_mode: "HTML" });
+  });
+
+  bot.command("regclose", (ctx) => {
+    if (!isTgAdmin(ctx)) return;
+    registrationOpen = false;
+    return ctx.reply("🔒 Pendaftaran event (<code>/register</code>) kini <b>DITUTUP</b>.", { parse_mode: "HTML" });
+  });
+
+  bot.command("claimopen", (ctx) => {
+    if (!isTgAdmin(ctx)) return;
+    claimOpen = true;
+    return ctx.reply("🔓 Tuntutan hadiah (<code>/claim</code>) kini <b>DIBUKA</b>.", { parse_mode: "HTML" });
+  });
+
+  bot.command("claimclose", (ctx) => {
+    if (!isTgAdmin(ctx)) return;
+    claimOpen = false;
+    return ctx.reply("🔒 Tuntutan hadiah (<code>/claim</code>) kini <b>DITUTUP</b>.", { parse_mode: "HTML" });
   });
 
   async function startRejectPrompt(ctx, type, id, logChatId, logMsgId, threadId, hasMedia = false) {
@@ -470,10 +541,16 @@ export function startTelegramBot() {
 
   // ================= REGISTER (TOPIC 80 + TAB Register) =================
   async function handleRegister(ctx, rawText, media = null) {
+    if (!registrationOpen) {
+      return ctx.reply(`🔒 Maaf, pendaftaran event sedang ditutup buat masa ini.`, {
+        parse_mode: "HTML", reply_to_message_id: ctx.message.message_id
+      });
+    }
+
     const body = rawText.replace(/^\/register(?:@\w+)?\s*/i, "").trim();
-    if (!media || media.type !== "photo" || !body) {
+    if (!body) {
       return ctx.reply(
-        [`❌ Sila hantar screenshot stat profile bersama caption <code>/register</code>.`, `💡 Contoh: <code>/register lyn &amp; fyy https://platoapp.com/link/aaa https://platoapp.com/link/bbb</code>`].join(NL),
+        [`❌ Format salah! Sila sertakan ID & Link Plato (gambar adalah optional).`, `💡 Contoh: <code>/register lyn &amp; fyy https://platoapp.com/link/aaa</code>`].join(NL),
         { parse_mode: "HTML", reply_to_message_id: ctx.message.message_id }
       );
     }
@@ -493,9 +570,9 @@ export function startTelegramBot() {
       links.forEach((l) => lines.push(`• ${esc(l)}`));
     }
 
-    const sent = await bot.telegram
-      .sendPhoto(LOG_CHAT_ID, media.fileId, { caption: lines.join(NL), parse_mode: "HTML", message_thread_id: LOG_TOPICS.register })
-      .catch((err) => { console.error("Gagal hantar register log:", err); return null; });
+    const sent = media?.type === "photo"
+      ? await bot.telegram.sendPhoto(LOG_CHAT_ID, media.fileId, { caption: lines.join(NL), parse_mode: "HTML", message_thread_id: LOG_TOPICS.register }).catch((err) => { console.error("Gagal hantar register log:", err); return null; })
+      : await bot.telegram.sendMessage(LOG_CHAT_ID, lines.join(NL), { parse_mode: "HTML", disable_web_page_preview: true, message_thread_id: LOG_TOPICS.register }).catch((err) => { console.error("Gagal hantar register log:", err); return null; });
     if (!sent) return ctx.reply("❌ Gagal menghantar pendaftaran ke Log Channel.");
 
     sheetAppendRow(SHEET_TABS.register, "E", [getTodayMY(), userName, playersText, links.join(NL) || "-"]);
@@ -511,7 +588,7 @@ export function startTelegramBot() {
     const answerText = rawText.replace(/^\/submit(?:@\w+)?\s*/i, "").trim().slice(0, 1000);
     if (!answerText && !media) {
       return ctx.reply(
-        [`❌ Format salah! Sila sertakan jawapan atau gambar penyertaan.`, `💡 Contoh: <code>/submit Jawapan anda</code> (boleh hantar bersama gambar)`].join(NL),
+        [`❌ Format salah! Sila sertakan jawapan atau gambar penyertaan.`, `💡 Contoh: <code>/submit Jawapan anda</code> (gambar adalah optional)`].join(NL),
         { parse_mode: "HTML", reply_to_message_id: ctx.message.message_id }
       );
     }
@@ -607,6 +684,12 @@ export function startTelegramBot() {
 
   // ================= CLAIM (TOPIC 4 + TAB Giveaway) =================
   bot.command("claim", async (ctx) => {
+    if (!claimOpen) {
+      return ctx.reply("🔒 Maaf, tuntutan hadiah sedang ditutup buat masa ini.", {
+        parse_mode: "HTML", reply_to_message_id: ctx.message.message_id
+      });
+    }
+
     const parts = ctx.message.text.trim().split(/\s+/);
     const platoLink = parts[1];
     const item = parts.slice(2).join(" ");
@@ -915,6 +998,11 @@ export function startTelegramBot() {
     const platoId = ctx.message.text.trim();
     if (platoId.startsWith("/")) return ctx.reply("⚠️ ID Plato tidak boleh bermula dengan command `/`. Sila taip ID Plato yang betul:");
 
+    if (isBannedFromGiveaway(ctx.from.id) || isBannedFromGiveaway(platoId)) {
+      userRegistrationState.delete(ctx.from.id);
+      return ctx.reply("❌ Maaf, ID ini tidak dibenarkan menyertai giveaway ini.");
+    }
+
     const name = ctx.from.first_name || ctx.from.username || String(ctx.from.id);
     game.participants.set(ctx.from.id, { name, platoId });
     userPlatoIds.set(ctx.from.id, platoId);
@@ -926,13 +1014,11 @@ export function startTelegramBot() {
 
   bot.telegram.setMyCommands([
     { command: "claim", description: "Claim Giveaway (/claim Link_Plato Item)" },
-    { command: "register", description: "Event Registration (/register ID Link + Gambar)" },
-    { command: "submit", description: "Event Submit (/submit Jawapan + Gambar)" },
+    { command: "register", description: "Event Registration (/register ID Link + Gambar Optional)" },
+    { command: "submit", description: "Event Submit (/submit Jawapan + Gambar Optional)" },
     { command: "report", description: "Report Bug/Player (/report ID_Plato Sebab)" },
     { command: "suggest", description: "Suggestions (/suggest Cadangan)" },
     { command: "help", description: "Bot Helper" },
-    { command: "giveaway", description: "[Admin] Mulakan Giveaway" },
-    { command: "reroll", description: "[Admin] Reroll pemenang giveaway" },
   ]).catch(() => {});
 
   checkAndMirrorChannel();
